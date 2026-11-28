@@ -30,7 +30,7 @@ var webFS embed.FS
 
 var webSub, _ = fs.Sub(webFS, "web")
 
-var version = "1.5.3"
+var version = "1.5.4"
 
 type App struct {
 	mu      sync.Mutex
@@ -49,6 +49,7 @@ type App struct {
 
 	sessions    *sessionStore
 	login       *loginGuard
+	entry       *entryGuard
 	term        *termHub
 	needRestart bool
 	tlsActive   bool // 当前进程是否真的以 HTTPS 在跑（没有证书时先退回 HTTP）
@@ -80,6 +81,7 @@ func NewApp(cfgPath string, cfg *Config, logs *LogBuffer) *App {
 		started:  time.Now(),
 		sessions: newSessionStore(12 * time.Hour),
 		login:    newLoginGuard(),
+		entry:    newEntryGuard(),
 	}
 	a.term = newTermHub(logs)
 	p, err := NewProxy(cfg, logs)
@@ -424,9 +426,8 @@ func (a *App) proxyHandler() http.Handler {
 			w.Header().Set("Strict-Transport-Security", "max-age=15552000")
 		}
 		cfg := a.Config()
-		path, ok := cfg.entrySwitch(r)
+		path, ok := a.guardedEntry(w, r)
 		if !ok {
-			denyEntry(w)
 			return
 		}
 		// 通过安全入口的来源网络顺手完成「敲门」：转发的端口只对这个
@@ -465,8 +466,7 @@ func (a *App) plainOnTLSHandler() http.Handler {
 	proxy := a.proxyHandler()
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		cfg := a.Config()
-		if _, ok := cfg.entrySwitch(r); !ok {
-			denyEntry(w)
+		if _, ok := a.guardedEntry(w, r); !ok {
 			return
 		}
 		host, port := splitHost(r.Host)
