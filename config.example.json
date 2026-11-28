@@ -19,7 +19,7 @@
     "allowLoopback": true,
     "extraHosts": [],
     "entryPath": "",
-    "knockForward": false
+    "knockForward": true
   },
   "proxy": [
     {
