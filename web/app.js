@@ -119,7 +119,7 @@ function fillForms() {
   $('#s-reqdomain').checked = !!sec.requireDomain;
   $('#s-extrahosts').value = (sec.extraHosts || []).join(', ');
   $('#s-entry').value = sec.entryPath || '';
-  $('#f-knock').checked = !!sec.knockForward;
+  $('#f-knock').checked = sec.knockForward !== false;
   renderEntryHint();
 
   const f = c.forward || {}, ac = c.acme || {};
@@ -283,7 +283,7 @@ function renderRules() {
   wrap.innerHTML = rules.map((r, i) => `
     <div class="rule ${r.disable ? 'off' : ''}">
       <div class="rule-main">
-        <div class="rule-name">${esc(r.name)}${r.disable ? '<span class="badge">已停用</span>' : ''}</div>
+        <div class="rule-name">${esc(r.name)}${r.disable ? '<span class="badge">已停用</span>' : ''}${r.basicUser ? '<span class="badge">Basic 认证</span>' : ''}</div>
         <div class="rule-line"><code>${esc((r.hosts || []).join(', '))}</code>${r.path && r.path !== '/' ? '<code>' + esc(r.path) + '</code>' : ''}<span class="arrow">→</span><code>${esc(r.target)}</code></div>
       </div>
       <div class="rule-actions">
@@ -305,6 +305,8 @@ function openEditor(i) {
   $('#r-target').value = r.target || '';
   $('#r-headers').value = Object.entries(r.headers || {}).map(([k, v]) => k + ': ' + v).join('\n');
   $('#r-delHeaders').value = (r.delHeaders || []).join(', ');
+  $('#r-basicUser').value = r.basicUser || '';
+  $('#r-basicPass').value = r.basicPass || '';
   $('#r-preserveHost').checked = !!r.preserveHost;
   $('#r-insecure').checked = !!r.insecure;
   $('#r-disable').checked = !!r.disable;
@@ -329,6 +331,8 @@ function ruleFromForm() {
     disable: $('#r-disable').checked,
     headers,
     delHeaders: $('#r-delHeaders').value.split(/[,，\s]+/).map(s => s.trim()).filter(Boolean),
+    basicUser: $('#r-basicUser').value.trim(),
+    basicPass: $('#r-basicPass').value.trim(),
   };
 }
 

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/base64"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -354,5 +355,133 @@ func TestPlainRequestOnTLSPortRedirects(t *testing.T) {
 	a.plainOnTLSHandler().ServeHTTP(rec5, req5)
 	if want := "https://lightproxy.example.com:8686/entry/nas"; rec5.Header().Get("Location") != want {
 		t.Errorf("入口跳转 Location 期望 %s，得到 %s", want, rec5.Header().Get("Location"))
+	}
+}
+
+// ---- 真实来源 / 外网协议 ----
+
+func TestRealClientIPCannotBeSpoofed(t *testing.T) {
+	// 反代转发进来：连接来自回环，认内部头
+	r := newReq("panel.example.com", "127.0.0.1:51234")
+	r.Header.Set(clientHeader, "203.0.113.9")
+	if got := realClientIP(r); got != "203.0.113.9" {
+		t.Fatalf("回环连接应采信 %s，得到 %s", clientHeader, got)
+	}
+	// 内网直连面板：不是回环，头部一律不认，否则谁都能自称来自内网
+	r = newReq("panel.example.com", "192.168.31.50:51234")
+	r.Header.Set(clientHeader, "127.0.0.1")
+	if got := realClientIP(r); got != "192.168.31.50" {
+		t.Fatalf("非回环来源不应采信内部头，得到 %s", got)
+	}
+	// 普通外网来源
+	r = newReq("panel.example.com", "[2408:8207:1234::5]:443")
+	if got := realClientIP(r); got != "2408:8207:1234::5" {
+		t.Fatalf("IPv6 来源解析错误: %s", got)
+	}
+}
+
+func TestPublicScheme(t *testing.T) {
+	r := newReq("panel.example.com", "127.0.0.1:1000")
+	r.Header.Set("X-Forwarded-Proto", "https")
+	if !isSecureReq(r) {
+		t.Error("反代后面且 X-Forwarded-Proto=https 时应视为 https")
+	}
+	// 公网直连：伪造 X-Forwarded-Proto 不算数
+	r = newReq("panel.example.com", "203.0.113.9:1000")
+	r.Header.Set("X-Forwarded-Proto", "https")
+	if isSecureReq(r) {
+		t.Error("非回环来源的 X-Forwarded-Proto 不应被采信")
+	}
+	r = newReq("panel.example.com", "127.0.0.1:1000")
+	if isSecureReq(r) {
+		t.Error("没有 X-Forwarded-Proto 时应按 http 处理")
+	}
+}
+
+// ---- 规则级 Basic 认证 ----
+
+func TestBasicAuth(t *testing.T) {
+	rule := &compiledRule{cfg: Rule{BasicUser: "u", BasicPass: "p"}}
+	cases := []struct {
+		name, header string
+		want         bool
+	}{
+		{"无认证头", "", false},
+		{"其他方案", "Bearer abc", false},
+		{"非 base64", "Basic !!!", false},
+		{"缺冒号", "Basic " + basicToken("up"), false},
+		{"密码错", "Basic " + basicToken("u:x"), false},
+		{"用户名错", "Basic " + basicToken("x:p"), false},
+		{"正确", "Basic " + basicToken("u:p"), true},
+	}
+	for _, c := range cases {
+		r := newReq("nas.example.com", "203.0.113.9:1")
+		if c.header != "" {
+			r.Header.Set("Authorization", c.header)
+		}
+		if got := basicAuthOK(r, rule); got != c.want {
+			t.Errorf("%s: 期望 %v，得到 %v", c.name, c.want, got)
+		}
+	}
+}
+
+// ---- 终端 WebSocket 的 Origin 校验 ----
+
+func TestOriginOK(t *testing.T) {
+	// 命令行工具不带 Origin
+	if !originOK(newReq("panel.example.com", "192.168.31.9:1")) {
+		t.Error("没有 Origin 时应放行")
+	}
+	// 同源
+	r := newReq("panel.example.com", "192.168.31.9:1")
+	r.Header.Set("Origin", "http://panel.example.com")
+	if !originOK(r) {
+		t.Error("同源应放行")
+	}
+	// 跨站
+	r = newReq("panel.example.com", "192.168.31.9:1")
+	r.Header.Set("Origin", "https://evil.example.net")
+	if originOK(r) {
+		t.Error("跨站 Origin 必须拒绝")
+	}
+	// 反代：Host 被改写成 127.0.0.1:18080，真域名在 X-Forwarded-Host
+	r = newReq("127.0.0.1:18080", "127.0.0.1:40000")
+	r.Header.Set("Origin", "https://panel.example.com")
+	r.Header.Set("X-Forwarded-Host", "panel.example.com")
+	if !originOK(r) {
+		t.Error("反代后面应按 X-Forwarded-Host 判定同源")
+	}
+}
+
+func basicToken(s string) string {
+	return base64.StdEncoding.EncodeToString([]byte(s))
+}
+
+// 面板挂在反代后面时，连上来的永远是 127.0.0.1。
+// 「终端仅内网」必须按真实来源判断，否则公网访客会被当成内网放行。
+func TestTermLANOnlyBehindProxy(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.Term.Enable = true
+	cfg.Term.LANOnly = true
+	a := &App{cfg: cfg, logs: NewLogBuffer(16, "")}
+
+	r := newReq("panel.example.com", "127.0.0.1:50000")
+	r.Header.Set(clientHeader, "203.0.113.9")
+	if a.termAllowed(httptest.NewRecorder(), r) {
+		t.Error("反代后面来的公网来源必须被拒绝")
+	}
+
+	r = newReq("panel.example.com", "127.0.0.1:50000")
+	r.Header.Set(clientHeader, "192.168.31.20")
+	if !a.termAllowed(httptest.NewRecorder(), r) {
+		t.Error("内网来源应放行")
+	}
+
+	// 关掉「仅内网」后公网也能用，这是用户明确的选择
+	cfg.Term.LANOnly = false
+	r = newReq("panel.example.com", "127.0.0.1:50000")
+	r.Header.Set(clientHeader, "203.0.113.9")
+	if !a.termAllowed(httptest.NewRecorder(), r) {
+		t.Error("关掉仅内网后应放行")
 	}
 }

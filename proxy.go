@@ -1,8 +1,10 @@
 package main
 
 import (
+	"crypto/subtle"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"net"
@@ -99,9 +101,16 @@ func buildRule(r Rule, logs *LogBuffer) (*compiledRule, error) {
 			if r.PreserveHost {
 				pr.Out.Host = pr.In.Host
 			}
+			// 入站 X-Forwarded-For / X-Real-IP 一律不可信：客户端想写什么就写什么。
+			// 先删干净，再用 TCP 层的真实来源重建，否则上游拿它做 IP 白名单会被绕过。
+			pr.Out.Header.Del("X-Forwarded-For")
+			pr.Out.Header.Del("X-Real-IP")
+			pr.Out.Header.Del(clientHeader)
 			pr.SetXForwarded()
-			if ip := clientIP(pr.In); ip != "" {
+			ip := remoteHost(pr.In.RemoteAddr)
+			if ip != "" {
 				pr.Out.Header.Set("X-Real-IP", ip)
+				pr.Out.Header.Set(clientHeader, ip)
 			}
 			for k, v := range headers {
 				pr.Out.Header.Set(k, expandVars(v, pr.In))
@@ -141,14 +150,11 @@ func scheme(r *http.Request) string {
 	return "http"
 }
 
+// clientIP 取这条 TCP 连接的真实来源地址。
+// 这里刻意不看 X-Forwarded-For：反代自己就是最外层，入站的那个头完全由客户端
+// 决定，用它会导致 {client} 变量和日志里的来源都能被伪造。
 func clientIP(r *http.Request) string {
-	if v := r.Header.Get("X-Forwarded-For"); v != "" {
-		if i := strings.IndexByte(v, ','); i > 0 {
-			return strings.TrimSpace(v[:i])
-		}
-		return strings.TrimSpace(v)
-	}
-	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
+	if host := remoteHost(r.RemoteAddr); host != "" {
 		return host
 	}
 	return r.RemoteAddr
@@ -168,9 +174,21 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	rule := p.find(host, r.URL.Path)
 	if rule == nil {
 		p.errs.Add(1)
+		// 不回显 Host 与路径：扫描器一撞就能确认「这里是反向代理」，
+		// 还会顺手把探测到的域名写进它的字典。统一按「没有这个服务」回。
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		w.WriteHeader(http.StatusNotFound)
-		fmt.Fprintf(w, "没有匹配的转发规则\nhost: %s\npath: %s\n", host, r.URL.Path)
+		fmt.Fprint(w, "404 page not found\n")
+		return
+	}
+
+	// 规则级 Basic 认证：给没有登录、或者登录很弱的上游加一道门。
+	if rule.cfg.BasicUser != "" && !basicAuthOK(r, rule) {
+		w.Header().Set("WWW-Authenticate", `Basic realm="lightproxy", charset="UTF-8"`)
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusUnauthorized)
+		fmt.Fprint(w, "401 Unauthorized\n")
 		return
 	}
 
@@ -226,6 +244,27 @@ func pathMatch(prefix, path string) bool {
 		return false
 	}
 	return len(path) == len(prefix) || path[len(prefix)] == '/'
+}
+
+// basicAuthOK 校验规则级 Basic 认证。
+// 用户名与密码都用常量时间比较，避免用响应时间反推已猜对几位。
+func basicAuthOK(r *http.Request, rule *compiledRule) bool {
+	const prefix = "Basic "
+	h := r.Header.Get("Authorization")
+	if len(h) <= len(prefix) || !strings.EqualFold(h[:len(prefix)], prefix) {
+		return false
+	}
+	raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(h[len(prefix):]))
+	if err != nil {
+		return false
+	}
+	user, pass, ok := strings.Cut(string(raw), ":")
+	if !ok {
+		return false
+	}
+	uOK := subtle.ConstantTimeCompare([]byte(user), []byte(rule.cfg.BasicUser)) == 1
+	pOK := subtle.ConstantTimeCompare([]byte(pass), []byte(rule.cfg.BasicPass)) == 1
+	return uOK && pOK
 }
 
 // respRecorder 记录状态码与字节数，并通过 Unwrap 保留 Hijack（WebSocket）能力。

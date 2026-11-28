@@ -30,7 +30,7 @@ var webFS embed.FS
 
 var webSub, _ = fs.Sub(webFS, "web")
 
-var version = "1.5.2"
+var version = "1.5.3"
 
 type App struct {
 	mu      sync.Mutex
@@ -48,6 +48,7 @@ type App struct {
 	started time.Time
 
 	sessions    *sessionStore
+	login       *loginGuard
 	term        *termHub
 	needRestart bool
 	tlsActive   bool // 当前进程是否真的以 HTTPS 在跑（没有证书时先退回 HTTP）
@@ -78,6 +79,7 @@ func NewApp(cfgPath string, cfg *Config, logs *LogBuffer) *App {
 		logs:     logs,
 		started:  time.Now(),
 		sessions: newSessionStore(12 * time.Hour),
+		login:    newLoginGuard(),
 	}
 	a.term = newTermHub(logs)
 	p, err := NewProxy(cfg, logs)
@@ -399,7 +401,7 @@ func (a *App) applyForward(cfg *Config) error {
 	fc.LocalPorts = localForwardPorts(cfg)
 	// 敲门放行开关与转发解耦：只改开关不重建监听，不打断进行中的会话
 	SetKnockEnabled(cfg.knockRequired())
-	if cfg.Security.KnockForward && cfg.Security.EntryPath == "" {
+	if cfg.knockOn() && cfg.Security.EntryPath == "" {
 		a.logs.Warnf("「转发端口敲门放行」需要先配置安全入口，当前未生效")
 	}
 	// 占用端口 = 反代/跳转端口 + 面板端口：转发规则撞上就整条跳过
@@ -415,6 +417,12 @@ func (a *App) applyForward(cfg *Config) error {
 // proxyHandler 是反代入口：先过「安全入口」与「只允许域名访问」，再交给规则匹配。
 func (a *App) proxyHandler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// HSTS：只在这条连接本身就是 TLS 时下发。浏览器记住之后，
+		// 之后的访问不会再被降级成 http://（也就没法被中间人摘走 cookie）。
+		// 不加 includeSubDomains：用户可能还有别的子域只跑 http，别把人家弄挂。
+		if r.TLS != nil {
+			w.Header().Set("Strict-Transport-Security", "max-age=15552000")
+		}
 		cfg := a.Config()
 		path, ok := cfg.entrySwitch(r)
 		if !ok {
@@ -492,9 +500,16 @@ func splitHost(host string) (string, string) {
 }
 
 // guardedAdmin 是管理面板入口：同样拦 IP 直连，允许经反代域名访问。
+// 顺手补上几条基础安全头——面板自己就能改配置、开 root shell，
+// 被 iframe 套住做点击劫持的代价太大。
 func (a *App) guardedAdmin() http.Handler {
 	inner := a.adminHandler()
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		h.Set("X-Frame-Options", "DENY")
+		h.Set("Content-Security-Policy", "frame-ancestors 'none'")
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("Referrer-Policy", "same-origin")
 		cfg := a.Config()
 		if reason := cfg.allowAdminRequest(r); reason != "" {
 			denyHost(w, r, reason)
@@ -584,6 +599,104 @@ func (s *sessionStore) Drop(tok string) {
 	s.mu.Lock()
 	delete(s.m, tok)
 	s.mu.Unlock()
+}
+
+// ---------------- 登录失败限速 ----------------
+//
+// 面板一旦挂到反代域名后面就是公网可达的，而登录接口原本只有一句
+// 300ms 的延迟：攻击者开几百个并发就能把它摊薄成每秒上千次尝试。
+// 这里按来源做失败计数：连错 5 次开始锁定，之后每多错一次锁定时长翻倍，
+// 最长 15 分钟；登录成功立刻清零。
+//
+// 键取的是「真实来源」（反代后面会带上内部头），所以走反代也能按访客 IP
+// 分别计数，不会把全家人锁在一起。表有上限并在写入时惰性清理，
+// 不会被大量随机来源撑爆内存。
+
+const (
+	loginFreeTries  = 5
+	loginBaseLock   = 15 * time.Second
+	loginMaxLock    = 15 * time.Minute
+	loginMaxEntries = 4096
+	loginIdleGC     = time.Hour
+)
+
+type loginEntry struct {
+	fails int
+	last  time.Time
+	until time.Time
+}
+
+type loginGuard struct {
+	mu sync.Mutex
+	m  map[string]*loginEntry
+}
+
+func newLoginGuard() *loginGuard { return &loginGuard{m: map[string]*loginEntry{}} }
+
+// wait 返回这个来源还要被挡多久，0 表示现在可以尝试。
+func (g *loginGuard) wait(key string) time.Duration {
+	if key == "" {
+		return 0
+	}
+	now := time.Now()
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if e := g.m[key]; e != nil && now.Before(e.until) {
+		return e.until.Sub(now)
+	}
+	return 0
+}
+
+// fail 记一次失败并返回本次触发的锁定时长（0 表示还没到阈值）。
+func (g *loginGuard) fail(key string) time.Duration {
+	if key == "" {
+		return 0
+	}
+	now := time.Now()
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.gcLocked(now)
+	e := g.m[key]
+	if e == nil {
+		e = &loginEntry{}
+		g.m[key] = e
+	}
+	e.fails++
+	e.last = now
+	if e.fails < loginFreeTries {
+		return 0
+	}
+	steps := e.fails - loginFreeTries
+	if steps > 6 {
+		steps = 6
+	}
+	d := loginBaseLock << uint(steps)
+	if d > loginMaxLock {
+		d = loginMaxLock
+	}
+	e.until = now.Add(d)
+	return d
+}
+
+func (g *loginGuard) reset(key string) {
+	if key == "" {
+		return
+	}
+	g.mu.Lock()
+	delete(g.m, key)
+	g.mu.Unlock()
+}
+
+// gcLocked 只在表满的时候扫一遍，清掉「一小时没动过、且不在锁定期」的记录。
+func (g *loginGuard) gcLocked(now time.Time) {
+	if len(g.m) < loginMaxEntries {
+		return
+	}
+	for k, e := range g.m {
+		if now.Sub(e.last) > loginIdleGC && !now.Before(e.until) {
+			delete(g.m, k)
+		}
+	}
 }
 
 // ---------------- 路由 ----------------
@@ -677,21 +790,39 @@ func (a *App) handleLogin(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]any{"ok": true})
 		return
 	}
+	key := realClientIP(r)
+	if d := a.login.wait(key); d > 0 {
+		secs := int(d.Seconds()) + 1
+		w.Header().Set("Retry-After", strconv.Itoa(secs))
+		a.logs.Warnf("管理面板登录被限速，来自 %s，还需等待 %ds", key, secs)
+		writeJSON(w, http.StatusTooManyRequests, map[string]any{
+			"error": fmt.Sprintf("失败次数过多，请 %d 秒后再试", secs),
+		})
+		return
+	}
 	userOK := subtle.ConstantTimeCompare([]byte(body.User), []byte(cfg.Admin.User)) == 1
 	passOK := subtle.ConstantTimeCompare([]byte(body.Pass), []byte(cfg.Admin.Pass)) == 1
 	if !userOK || !passOK {
-		time.Sleep(300 * time.Millisecond)
-		a.logs.Warnf("管理面板登录失败，来自 %s", clientIP(r))
+		lock := a.login.fail(key)
+		// 保留一点固定延迟：让「用户名错」与「密码错」在时间上无差别，
+		// 也顺便把单连接的尝试速度压到 5 次/秒以内。
+		time.Sleep(200 * time.Millisecond)
+		if lock > 0 {
+			a.logs.Warnf("管理面板登录失败，来自 %s，连续错太多次，已锁定 %s", key, lock.Round(time.Second))
+		} else {
+			a.logs.Warnf("管理面板登录失败，来自 %s", key)
+		}
 		writeJSON(w, 401, map[string]any{"error": "用户名或密码错误"})
 		return
 	}
+	a.login.reset(key)
 	tok := a.sessions.Create()
 	http.SetCookie(w, &http.Cookie{
 		Name: "lp_sess", Value: tok, Path: "/", HttpOnly: true,
 		SameSite: http.SameSiteLaxMode, MaxAge: int((12 * time.Hour).Seconds()),
-		Secure: r.TLS != nil,
+		Secure: isSecureReq(r),
 	})
-	a.logs.Infof("管理面板登录成功，来自 %s", clientIP(r))
+	a.logs.Infof("管理面板登录成功，来自 %s", key)
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 

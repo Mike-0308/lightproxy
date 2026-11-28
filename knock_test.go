@@ -93,7 +93,7 @@ func TestKnockDenyLogCooldown(t *testing.T) {
 
 func TestKnockRequiredDependsOnEntry(t *testing.T) {
 	c := DefaultConfig()
-	c.Security.KnockForward = true
+	c.Security.KnockForward = boolPtr(true)
 	c.Security.EntryPath = ""
 	if c.knockRequired() {
 		t.Error("没有安全入口时敲门不应生效")
@@ -102,7 +102,7 @@ func TestKnockRequiredDependsOnEntry(t *testing.T) {
 	if !c.knockRequired() {
 		t.Error("入口 + 开关都齐时应生效")
 	}
-	c.Security.KnockForward = false
+	c.Security.KnockForward = boolPtr(false)
 	if c.knockRequired() {
 		t.Error("开关关掉后不应生效")
 	}

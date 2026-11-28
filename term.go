@@ -18,6 +18,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"sort"
 	"strconv"
 	"strings"
@@ -393,17 +394,53 @@ func sendExit(ws *wsConn, msg string) {
 
 // termAllowed 检查总开关与来源限制。终端等于面板后的 root shell，
 // 默认只允许内网来源打开，公网来源一律 403。
+//
+// 来源必须用 realClientIP：面板挂在反代后面时，连上来的永远是 127.0.0.1，
+// 直接看 RemoteAddr 会把「公网访问」错判成「内网」，这一项形同虚设。
 func (a *App) termAllowed(w http.ResponseWriter, r *http.Request) bool {
 	cfg := a.Config()
 	if !cfg.Term.Enable {
 		writeJSON(w, http.StatusForbidden, map[string]any{"error": "终端功能已关闭，请在设置里打开"})
 		return false
 	}
-	if cfg.Term.LANOnly && !isLANAddr(r.RemoteAddr) {
+	if cfg.Term.LANOnly && !isLANAddr(realClientIP(r)) {
 		writeJSON(w, http.StatusForbidden, map[string]any{"error": "终端只允许内网访问；要在公网用请关掉「仅内网」"})
 		return false
 	}
 	return true
+}
+
+// hostOnly 取 host[:port] 里的主机名，小写、去端口、去结尾点、去 IPv6 方括号。
+func hostOnly(h string) string {
+	h = strings.ToLower(strings.TrimSpace(h))
+	if hp, _, err := net.SplitHostPort(h); err == nil {
+		h = hp
+	}
+	return strings.TrimSuffix(strings.Trim(h, "[]"), ".")
+}
+
+// originOK 校验 WebSocket 升级请求的 Origin。
+//
+// 不带 Origin 的（命令行工具、同源的老客户端）放行；带了的必须和当前访问
+// 的域名一致——否则就是别的站点的页面在替用户发起连接（跨站 WebSocket 劫持）。
+// 面板在反代后面时 Host 被改写成 127.0.0.1:18080，真域名在 X-Forwarded-Host，
+// 所以回环连接优先看后者。
+func originOK(r *http.Request) bool {
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	if origin == "" {
+		return true
+	}
+	u, err := url.Parse(origin)
+	if err != nil || u.Host == "" {
+		return false
+	}
+	want := r.Host
+	if isLoopbackAddr(r.RemoteAddr) {
+		if fh := r.Header.Get("X-Forwarded-Host"); fh != "" {
+			want = fh
+		}
+	}
+	return strings.EqualFold(hostOnly(u.Host), hostOnly(want))
 }
 
 // handleTermInfo 返回前端渲染界面需要的静态信息。
@@ -426,7 +463,7 @@ func (a *App) handleTermInfo(w http.ResponseWriter, r *http.Request) {
 		"defaultShell": cfg.Term.Shell,
 		"shells":       detectShells(),
 		"ssh":          list,
-		"lan":          isLANAddr(r.RemoteAddr),
+		"lan":          isLANAddr(realClientIP(r)),
 	})
 }
 
@@ -533,6 +570,11 @@ func (a *App) handleTermSessions(w http.ResponseWriter, r *http.Request) {
 // handleTermWS 接管连接：先补历史输出，然后双向转发。
 func (a *App) handleTermWS(w http.ResponseWriter, r *http.Request) {
 	if !a.termAllowed(w, r) {
+		return
+	}
+	if !originOK(r) {
+		a.logs.Warnf("终端 WebSocket 被跨站请求拦截，来源 %s，Origin %q", realClientIP(r), r.Header.Get("Origin"))
+		http.Error(w, "Origin 不匹配，拒绝建立终端连接", http.StatusForbidden)
 		return
 	}
 	s := a.term.get(r.URL.Query().Get("id"))

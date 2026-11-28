@@ -92,6 +92,8 @@
         <label class="row"><span>上游地址</span><input id="r-target" placeholder="http://192.168.31.10:5000"></label>
         <label class="row"><span>自定义请求头</span><textarea id="r-headers" rows="2" placeholder="每行一个，例如：X-Real-IP: {client}"></textarea></label>
         <label class="row"><span>删除请求头</span><input id="r-delHeaders" placeholder="逗号分隔，例如 Cookie,Referer"></label>
+        <label class="row"><span>Basic 用户</span><input id="r-basicUser" placeholder="留空则不启用（给上游加一道登录门）"></label>
+        <label class="row"><span>Basic 密码</span><input id="r-basicPass" type="password" autocomplete="new-password" placeholder="与上面的用户名一起生效"></label>
         <div class="checks">
           <label><input type="checkbox" id="r-preserveHost"> 保留原始 Host</label>
           <label><input type="checkbox" id="r-insecure"> 跳过上游证书校验</label>
@@ -128,7 +130,7 @@
         <label class="row checks-inline"><span>选项</span>
           <label class="chk"><input type="checkbox" id="f-hairpin"> 内网回环（内网设备用公网 IP 访问）</label>
           <label class="chk"><input type="checkbox" id="f-v6forward"> IPv6 裸转发（外网 IPv6 → 内网，默认开）</label>
-          <label class="chk"><input type="checkbox" id="f-knock"> 转发端口敲门放行（先访问安全入口才响应，需在「访问控制」里配置入口路径）</label>
+          <label class="chk"><input type="checkbox" id="f-knock"> 转发端口敲门放行（默认开：先访问安全入口才响应，需在「访问控制」里配置入口路径）</label>
         </label>
       </div>
 
@@ -358,8 +360,8 @@
         <label class="switch"><input type="checkbox" id="t-enable"><span></span>启用</label>
       </div>
       <p class="tip">终端等于面板后面的一个 shell，<b>拿到面板密码就等于拿到这台机器的 root</b>。建议保持「只允许内网」，
-        出门在外先用安全入口进面板，再临时关掉这一项。SSH 的密码与私钥口令按明文保存在 <code>config.json</code>（权限 0600），
-        不放心就改用私钥、不填口令。</p>
+        出门在外先用安全入口进面板，再临时关掉这一项（判断按真实来源，走反向代理进来也算公网，不会被误判成内网）。
+        SSH 的密码与私钥口令按明文保存在 <code>config.json</code>（权限 0600），不放心就改用私钥、不填口令。</p>
       <div class="form grid2">
         <label class="row"><span>保活时长（分钟）</span><input id="t-keep" type="number" min="0" max="1440" step="5"></label>
         <label class="row"><span>同时会话上限</span><input id="t-max" type="number" min="1" max="16"></label>
@@ -395,7 +397,7 @@
         看起来就像这个端口上没有服务——端口扫描器扫到了也进不来。<br>
         进过一次之后，浏览器会拿到一张 7 天有效的通行票据，页面里的 <code>/static</code>、<code>/api</code> 等资源照常加载，不用每次重输。
         <b>内网与本机始终可以直接访问</b>，不会把自己锁在外面；改了路径旧票据立即失效。<br>
-        另外，在「端口转发」页勾选<b>「转发端口敲门放行」</b>后，访问过这个入口的来源网络也会被加进转发端口的放行名单
+        另外，在「端口转发」页的<b>「转发端口敲门放行」默认就是开的</b>：访问过这个入口的来源网络会被加进转发端口的放行名单
         （IPv6 按 /64 记录，7 天有效）——出门前/到店里先开一次网页，mstsc 等直连端口的应用就都能用了。</p>
       <div class="form">
         <label class="row"><span>入口路径</span>

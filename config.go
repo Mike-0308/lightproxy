@@ -58,13 +58,22 @@ type SecurityConfig struct {
 	// 只有浏览器先通过一次安全入口的来源网络才放行（按来源 /64 记录，IPv4 按单个
 	// IP），名单外的连接接受后立即断开，扫描器识别不出端口后面的服务。
 	// 依赖 EntryPath（没配入口路径时此项不生效），有效期与入口票据一致（7 天）。
-	KnockForward bool `json:"knockForward,omitempty"`
+	// 用指针是为了区分「没配过」和「明确关掉」：缺省开启，老配置文件里没有这个
+	// 字段时也是开启状态，避免升级后转发端口忽然对全网裸奔。
+	KnockForward *bool `json:"knockForward,omitempty"`
+}
+
+// knockOn 返回敲门开关本身的状态（缺省开启）。
+func (c *Config) knockOn() bool {
+	return c.Security.KnockForward == nil || *c.Security.KnockForward
 }
 
 // knockRequired 返回转发端口是否需要敲门放行（敲门开关依赖安全入口）。
 func (c *Config) knockRequired() bool {
-	return c.Security.KnockForward && c.Security.EntryPath != ""
+	return c.knockOn() && c.Security.EntryPath != ""
 }
+
+func boolPtr(v bool) *bool { return &v }
 
 type TLSConfig struct {
 	Enable     bool   `json:"enable"`
@@ -88,6 +97,11 @@ type Rule struct {
 	Insecure     bool              `json:"insecure,omitempty"`
 	Headers      map[string]string `json:"headers,omitempty"`
 	DelHeaders   []string          `json:"delHeaders,omitempty"`
+	// BasicUser/BasicPass 非空时，这条规则在转发之前先要求 HTTP Basic 认证。
+	// 用来给「自己没有登录、或者登录页很弱」的上游（路由器后台、老 NAS）
+	// 加一道门；账号密码存在 config.json 里（0600），与 DDNS 密钥同等对待。
+	BasicUser string `json:"basicUser,omitempty"`
+	BasicPass string `json:"basicPass,omitempty"`
 }
 
 type DDNSConfig struct {
@@ -187,9 +201,11 @@ func DefaultConfig() *Config {
 			TTL:       600,
 			IPSources: []string{"http://ip.3322.net", "http://ddns.oray.com/checkip", "https://api.ipify.org"},
 		},
-		ACME:     ACMEConfig{CA: "letsencrypt", KeyType: "ec256", RenewDays: 30},
-		Forward:  ForwardConfig{Backend: "auto"},
-		Security: SecurityConfig{AllowLoopback: true},
+		ACME:    ACMEConfig{CA: "letsencrypt", KeyType: "ec256", RenewDays: 30},
+		Forward: ForwardConfig{Backend: "auto"},
+		// 敲门默认开启：转发端口对「先访问过安全入口」的来源才响应。
+		// 没配入口路径时它不生效（见 knockRequired），不会凭空挡住谁。
+		Security: SecurityConfig{AllowLoopback: true, KnockForward: boolPtr(true)},
 		Runtime:  RuntimeConfig{MemLimitMB: 32, AccessLog: false},
 		// 唤醒只有 UDP，没有常驻开销，默认开着。
 		WOL: WOLConfig{Devices: []WOLDevice{}},
@@ -458,6 +474,20 @@ func (c *Config) Normalize() error {
 			return fmt.Errorf("规则「%s」上游只支持 http/https", r.Name)
 		}
 		r.Target = strings.TrimRight(t, "/")
+
+		// Basic 认证：用户名不能带冒号（HTTP Basic 靠第一个冒号分界），
+		// 只填用户名不填密码会被当成「没配」，容易以为自己加了一道门，
+		// 所以这里直接拒绝，让它变成一个必须面对的错误。
+		r.BasicUser = strings.TrimSpace(r.BasicUser)
+		if strings.Contains(r.BasicUser, ":") {
+			return fmt.Errorf("规则「%s」的 Basic 用户名不能包含冒号", r.Name)
+		}
+		if r.BasicUser == "" && r.BasicPass != "" {
+			return fmt.Errorf("规则「%s」填了 Basic 密码但没填用户名", r.Name)
+		}
+		if r.BasicUser != "" && r.BasicPass == "" {
+			return fmt.Errorf("规则「%s」填了 Basic 用户名就必须填密码", r.Name)
+		}
 
 		if r.Headers != nil {
 			clean := make(map[string]string, len(r.Headers))

@@ -42,6 +42,63 @@ func isLANAddr(remoteAddr string) bool {
 	return ip != nil && (ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast())
 }
 
+// isLoopbackAddr 判断这条连接是不是本机自己发起的（反代转发到面板就是这个样子）。
+func isLoopbackAddr(remoteAddr string) bool {
+	host := remoteAddr
+	if h, _, err := net.SplitHostPort(remoteAddr); err == nil {
+		host = h
+	}
+	ip := net.ParseIP(strings.Trim(host, "[]"))
+	return ip != nil && ip.IsLoopback()
+}
+
+// clientHeader 是反代转给面板时携带真实来源的内部头。
+// 面板与终端都开在 127.0.0.1 上，连接反过来看永远是回环地址，
+// 不带上真实来源的话，「仅内网」这类判断会全部失效。
+const clientHeader = "X-Lp-Client"
+
+// realClientIP 返回请求的真实来源地址。
+//
+// 只有连接本身来自本机回环（也就是我们自己的反代）时才认 clientHeader ——
+// 内网或外网的机器直连面板端口是伪造不了这个头的，因为它们的 RemoteAddr
+// 不是回环。这样既保住了「面板走反代也能识别真实来源」，又不会被客户端
+// 自带一个 X-Forwarded-For 糊弄过去。
+func realClientIP(r *http.Request) string {
+	if isLoopbackAddr(r.RemoteAddr) {
+		if v := strings.TrimSpace(r.Header.Get(clientHeader)); v != "" {
+			return v
+		}
+	}
+	return remoteHost(r.RemoteAddr)
+}
+
+// remoteHost 从 RemoteAddr 里剥掉端口（兼容 [::1]:1234 这种 IPv6 写法）。
+func remoteHost(addr string) string {
+	if h, _, err := net.SplitHostPort(addr); err == nil {
+		return strings.Trim(h, "[]")
+	}
+	return strings.Trim(addr, "[]")
+}
+
+// publicScheme 返回「浏览器那一侧」看到的协议。
+//
+// 面板和反代之间的这一跳永远是明文 HTTP，r.TLS 看不出外网是不是 HTTPS；
+// 反代在 X-Forwarded-Proto 里记了真实协议。同样只在回环连接上才认它。
+func publicScheme(r *http.Request) string {
+	if r.TLS != nil {
+		return "https"
+	}
+	if isLoopbackAddr(r.RemoteAddr) {
+		if p := strings.ToLower(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto"))); p == "https" {
+			return "https"
+		}
+	}
+	return "http"
+}
+
+// isSecureReq 表示这次访问在浏览器眼里是不是 https，用来决定 cookie 要不要带 Secure。
+func isSecureReq(r *http.Request) bool { return publicScheme(r) == "https" }
+
 // knownHost 判断域名是否是配置里出现过的（反代规则域名或额外放行域名）。
 func (c *Config) knownHost(host string) bool {
 	host = strings.ToLower(strings.TrimSuffix(host, "."))
@@ -191,7 +248,7 @@ func (c *Config) markEntryCookie(w http.ResponseWriter, r *http.Request) {
 		Path:     "/",
 		HttpOnly: true,
 		SameSite: http.SameSiteLaxMode,
-		Secure:   r.TLS != nil,
+		Secure:   isSecureReq(r),
 		MaxAge:   7 * 24 * 3600,
 	})
 }
