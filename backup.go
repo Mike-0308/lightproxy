@@ -30,6 +30,9 @@ const (
 	backupMaxOneFil = 2 << 20
 )
 
+// 终端相关的持久化文件（连接密文 + 加密密钥 + 应用锁密码哈希），导入导出时一并带上。
+var backupTermFiles = []string{termConnsFile, termKeyFile, termAccessFile}
+
 // certFileExts 是备份时收进 zip 的证书文件后缀。
 func isCertFileName(name string) bool {
 	switch strings.ToLower(filepath.Ext(name)) {
@@ -109,6 +112,14 @@ func buildBackupZip(cfg *Config) ([]byte, error) {
 				return nil, err
 			}
 		}
+		// 终端连接（密文）、终端加密密钥、终端应用锁哈希
+		for _, name := range backupTermFiles {
+			if data, rerr := os.ReadFile(filepath.Join(cfg.baseDir, name)); rerr == nil {
+				if err := zipAdd(zw, name, data, 0o600); err != nil {
+					return nil, err
+				}
+			}
+		}
 	}
 
 	if err := zw.Close(); err != nil {
@@ -135,6 +146,8 @@ type backupContent struct {
 	AccountKey []byte
 	Certs      map[string][]byte
 	Names      []string
+	// TermFiles 是终端连接/密钥/应用锁文件（键为小写文件名），旧备份里没有则为空。
+	TermFiles map[string][]byte
 }
 
 // readBackupZip 解析备份包。只接受根目录下的 config.json 与 certs/ 下的证书文件，
@@ -144,7 +157,7 @@ func readBackupZip(data []byte) (*backupContent, error) {
 	if err != nil {
 		return nil, errors.New("不是有效的 zip 压缩包")
 	}
-	out := &backupContent{Certs: map[string][]byte{}}
+	out := &backupContent{Certs: map[string][]byte{}, TermFiles: map[string][]byte{}}
 	var total int64
 	for _, f := range zr.File {
 		if f.FileInfo().IsDir() {
@@ -183,6 +196,10 @@ func readBackupZip(data []byte) (*backupContent, error) {
 		case isCertFileName(base):
 			out.Certs[base] = buf
 			out.Names = append(out.Names, base)
+		default:
+			if isBackupTermFile(base) {
+				out.TermFiles[strings.ToLower(base)] = buf
+			}
 		}
 	}
 	if len(out.ConfigJSON) == 0 {
@@ -211,5 +228,37 @@ func restoreCerts(dir string, certs map[string][]byte) ([]string, error) {
 		names = append(names, name)
 	}
 	sort.Strings(names)
+	return names, nil
+}
+
+func isBackupTermFile(name string) bool {
+	for _, n := range backupTermFiles {
+		if strings.EqualFold(name, n) {
+			return true
+		}
+	}
+	return false
+}
+
+// restoreTermFiles 把终端连接 / 密钥 / 应用锁文件写回配置目录（0600）。
+func restoreTermFiles(dir string, files map[string][]byte) ([]string, error) {
+	if dir == "" || len(files) == 0 {
+		return nil, nil
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return nil, err
+	}
+	var names []string
+	for _, n := range backupTermFiles {
+		data, ok := files[strings.ToLower(n)]
+		if !ok {
+			continue
+		}
+		if err := os.WriteFile(filepath.Join(dir, n), data, 0o600); err != nil {
+			return names, fmt.Errorf("写入 %s 失败: %w", n, err)
+		}
+		_ = os.Chmod(filepath.Join(dir, n), 0o600)
+		names = append(names, n)
+	}
 	return names, nil
 }

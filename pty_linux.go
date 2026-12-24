@@ -6,9 +6,13 @@ package main
 // 只用 syscall + unsafe，保持「零第三方依赖」。
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
+	"os/user"
+	"strconv"
+	"strings"
 	"syscall"
 	"unsafe"
 )
@@ -55,9 +59,10 @@ func openPTY() (*os.File, *os.File, error) {
 }
 
 // startShell 起一个 shell 挂到新 PTY 上，返回主端用于收发。
-func startShell(shell string, rows, cols uint16) (*exec.Cmd, *os.File, error) {
-	if shell == "" {
-		shell = "/bin/sh"
+// argv 允许带参数（如 /bin/bash -l）；username 非空时以该用户身份运行（需要 root 权限）。
+func startShell(argv []string, username string, rows, cols uint16) (*exec.Cmd, *os.File, error) {
+	if len(argv) == 0 {
+		argv = []string{"/bin/sh"}
 	}
 	m, s, err := openPTY()
 	if err != nil {
@@ -65,7 +70,7 @@ func startShell(shell string, rows, cols uint16) (*exec.Cmd, *os.File, error) {
 	}
 	resizePTY(m, rows, cols)
 
-	cmd, err := spawnShell(shell, s)
+	cmd, err := spawnShell(argv, username, s)
 	if err != nil {
 		s.Close()
 		m.Close()
@@ -74,6 +79,52 @@ func startShell(shell string, rows, cols uint16) (*exec.Cmd, *os.File, error) {
 	// 从端已经在子进程里 dup 走了，父进程这边只留主端。
 	s.Close()
 	return cmd, m, nil
+}
+
+// resolveLocalUser 解析本机用户，返回切换身份所需的 uid/gid 和补充环境变量。
+func resolveLocalUser(username string) (cred *syscall.Credential, extraEnv []string, err error) {
+	u, err := user.Lookup(username)
+	if err != nil {
+		return nil, nil, fmt.Errorf("本机用户 %q 不存在", username)
+	}
+	uid, err := strconv.Atoi(u.Uid)
+	if err != nil {
+		return nil, nil, err
+	}
+	gid, err := strconv.Atoi(u.Gid)
+	if err != nil {
+		return nil, nil, err
+	}
+	// 当前进程已经是这个用户时不用切换（也避免非 root 进程调用 setuid 失败）
+	if uid != os.Getuid() {
+		cred = &syscall.Credential{Uid: uint32(uid), Gid: uint32(gid)}
+	}
+	home := u.HomeDir
+	if home == "" {
+		home = "/"
+	}
+	extraEnv = []string{"HOME=" + home, "USER=" + username, "LOGNAME=" + username}
+	return cred, extraEnv, nil
+}
+
+// buildShellEnv 组装 shell 的环境变量：继承当前环境，强制覆盖 TERM 等关键项。
+func buildShellEnv(extra []string) []string {
+	env := os.Environ()
+	over := map[string]bool{"TERM": true, "COLORTERM": true}
+	for _, kv := range extra {
+		if i := strings.IndexByte(kv, '='); i > 0 {
+			over[kv[:i]] = true
+		}
+	}
+	base := make([]string, 0, len(env)+len(extra)+2)
+	for _, kv := range env {
+		if i := strings.IndexByte(kv, '='); i > 0 && over[kv[:i]] {
+			continue
+		}
+		base = append(base, kv)
+	}
+	base = append(base, "TERM=xterm-256color", "COLORTERM=truecolor")
+	return append(base, extra...)
 }
 
 // spawnShell 在新会话里 exec shell，并把 PTY 从端设成它的控制终端。
@@ -85,16 +136,27 @@ func startShell(shell string, rows, cols uint16) (*exec.Cmd, *os.File, error) {
 //	"Setctty set but Ctty not valid in child"
 //
 // 表现为本机终端一律打不开（路由器上进程常开几张表，fd 号基本都大于 2）。
-func spawnShell(shell string, tty *os.File) (*exec.Cmd, error) {
-	env := append(os.Environ(), "TERM=xterm-256color", "COLORTERM=truecolor")
+func spawnShell(argv []string, username string, tty *os.File) (*exec.Cmd, error) {
+	cred, extraEnv, err := resolveLocalUser(username)
+	if err != nil {
+		if username != "" {
+			return nil, err
+		}
+		cred, extraEnv = nil, nil
+	}
+	env := buildShellEnv(extraEnv)
 	var last error
 
 	// 优先带控制终端（Ctrl+C、fg/bg 这类作业控制要它）；失败再退一步不设。
 	for _, setctty := range []bool{true, false} {
-		cmd := exec.Command(shell, "-i")
+		cmd := exec.Command(argv[0], argv[1:]...)
 		cmd.Stdin, cmd.Stdout, cmd.Stderr = tty, tty, tty
 		cmd.Env = env
-		cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Setctty: setctty, Ctty: 0}
+		attr := &syscall.SysProcAttr{Setsid: true, Setctty: setctty, Ctty: 0}
+		if cred != nil {
+			attr.Credential = cred
+		}
+		cmd.SysProcAttr = attr
 		if err := cmd.Start(); err == nil {
 			return cmd, nil
 		} else {
@@ -106,6 +168,9 @@ func spawnShell(shell string, tty *os.File) (*exec.Cmd, error) {
 				_, _ = cmd.Process.Wait()
 			}
 		}
+	}
+	if last == nil {
+		last = errors.New("启动本机 shell 失败")
 	}
 	return nil, last
 }

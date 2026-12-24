@@ -142,7 +142,6 @@ function fillForms() {
   $('#t-keep').value = tm.keepMin == null ? 60 : tm.keepMin;
   $('#t-max').value = tm.maxSessions || 4;
   $('#t-shell').value = tm.shell || '';
-  renderSSH();
 }
 
 /* ---------- 安全入口提示 ---------- */
@@ -158,14 +157,24 @@ function renderEntryHint() {
   }
   const path = '/' + raw.replace(/^\/+/, '').replace(/\/+$/, '');
   const rules = (state.config && state.config.proxy) || [];
+  const adminPort = String((state.status && state.status.adminListen) || '').split(':').pop();
   let host = '';
+  // 优先找指向管理面板的规则（上游是 127.0.0.1:<adminPort>），安全入口只作用于它
   for (const r of rules) {
     if (r.disable) continue;
+    let isPanel = false;
+    try {
+      const u = new URL(r.target);
+      const p = u.port || (u.protocol === 'https:' ? '443' : '80');
+      const h = u.hostname.replace(/^\[|\]$/g, '');
+      isPanel = p === adminPort && (h === '127.0.0.1' || h === 'localhost' || h === '::1');
+    } catch (e) { /* 忽略非法地址 */ }
+    if (!isPanel) continue;
     host = (r.hosts || []).find(h => h && !h.startsWith('*.')) || '';
     if (host) break;
   }
   if (!host) {
-    el.textContent = '外网入口：https://你的域名:端口' + path;
+    el.textContent = '外网入口：https://面板域名:端口' + path;
     return;
   }
   const port = +$('#s-pubport').value || (state.config && state.config.tls && state.config.tls.publicPort) || 443;
@@ -223,7 +232,7 @@ function renderOverview() {
 
   const entry = (s.security && s.security.entryPath) || '';
   $('#ov-entry').textContent = entry
-    ? entry + '（外网只认这个路径，内网不受限）'
+    ? entry + '（仅保护管理面板，内网不受限）'
     : '未启用';
 
   const rules = s.rules || [];
@@ -407,7 +416,7 @@ function renderForward() {
       if (st.knocks && st.knocks.length) {
         rows.push(`<div class="mini-row"><span class="dot ok"></span><div class="grow">
           <div>已敲门放行：${esc(st.knocks.join('、'))}</div>
-          <div class="mono">只有这些来源网络能连转发的端口（重新访问安全入口可续期）</div></div></div>`);
+          <div class="mono">只有这些来源网络能连转发的端口（重新登录管理面板可续期）</div></div></div>`);
       }
     }
     if (st.openPorts && st.openPorts.length) {
@@ -652,73 +661,6 @@ $('#wolList').addEventListener('click', async e => {
   setTimeout(() => { b.disabled = false; }, 800);
 });
 
-/* ---------- SSH 连接表（设置页） ---------- */
-
-function sshConns() {
-  state.config.term = state.config.term || {};
-  if (!Array.isArray(state.config.term.ssh)) state.config.term.ssh = [];
-  return state.config.term.ssh;
-}
-
-function renderSSH() {
-  const list = sshConns();
-  $('#sshList').innerHTML = list.map((c, i) => {
-    const isKey = c.auth === 'key';
-    return `
-    <div class="ssh-row">
-      <input data-sf="name" data-i="${i}" value="${esc(c.name || '')}" placeholder="群晖">
-      <input data-sf="host" data-i="${i}" value="${esc(c.host || '')}" placeholder="192.168.31.10">
-      <input data-sf="port" data-i="${i}" type="number" min="1" max="65535" value="${c.port || 22}">
-      <input data-sf="user" data-i="${i}" value="${esc(c.user || '')}" placeholder="root">
-      <select data-sf="auth" data-i="${i}">
-        <option value="password"${isKey ? '' : ' selected'}>密码</option>
-        <option value="key"${isKey ? ' selected' : ''}>私钥</option>
-      </select>
-      <input data-sf="secret" data-i="${i}" value="${esc(isKey ? (c.keyPath || '') : (c.password || ''))}"
-        placeholder="${isKey ? '/root/.ssh/id_ed25519' : '登录密码'}">
-      <button class="del" data-delssh="${i}" title="删除">×</button>
-    </div>`;
-  }).join('');
-}
-
-$('#btnAddSSH').addEventListener('click', () => {
-  sshConns().push({ name: '', host: '', port: 22, user: 'root', auth: 'password', password: '' });
-  renderSSH();
-  const names = $$('#sshList input[data-sf="name"]');
-  if (names.length) names[names.length - 1].focus();
-});
-
-$('#sshList').addEventListener('input', e => {
-  const el = e.target.closest('[data-sf]');
-  if (!el || el.tagName === 'SELECT') return;
-  const c = sshConns()[+el.dataset.i];
-  if (!c) return;
-  const f = el.dataset.sf;
-  if (f === 'secret') {
-    if (c.auth === 'key') c.keyPath = el.value.trim();
-    else c.password = el.value;
-    return;
-  }
-  if (f === 'port') c.port = +el.value || 22;
-  else c[f] = el.value.trim();
-});
-
-$('#sshList').addEventListener('change', e => {
-  const el = e.target.closest('select[data-sf]');
-  if (!el) return;
-  const c = sshConns()[+el.dataset.i];
-  if (!c) return;
-  c.auth = el.value;
-  renderSSH();
-});
-
-$('#sshList').addEventListener('click', e => {
-  const b = e.target.closest('[data-delssh]');
-  if (!b) return;
-  sshConns().splice(+b.dataset.delssh, 1);
-  renderSSH();
-});
-
 /* ---------- 配置收集与保存 ---------- */
 
 function collectConfig() {
@@ -781,7 +723,7 @@ function collectConfig() {
   c.acme.accessKeyId = $('#a-ak').value.trim();
   c.acme.accessKeySecret = $('#a-sk').value.trim();
 
-  // 终端（SSH 列表在编辑时已经写回 state.config.term.ssh）
+  // 终端（开关 / 保活 / 会话上限 / 默认 shell；连接与密码在终端页维护，不进 config.json）
   c.term = c.term || {};
   c.term.enable = $('#t-enable').checked;
   c.term.lanOnly = $('#t-lanonly').checked;
@@ -846,7 +788,7 @@ function switchTab(name) {
   if (name === 'forward') renderForward();
   if (name === 'acme') renderACME();
   if (name === 'wol') { renderWOL(); renderWOLEdit(); }
-  if (name === 'term') TermUI.show();
+  document.body.classList.toggle('wide', name === 'term');
 }
 
 $('#tabs').addEventListener('click', e => {
@@ -1217,7 +1159,6 @@ setInterval(() => {
 
 const TABS = ['overview', 'proxy', 'forward', 'ddns', 'acme', 'wol', 'term', 'logs', 'settings'];
 
-// 等 term.js 加载完再切初始页：hash 直接指到「终端」时 switchTab 会用到 TermUI
 document.addEventListener('DOMContentLoaded', async () => {
   const initial = location.hash.slice(1);
   if (TABS.includes(initial)) switchTab(initial);

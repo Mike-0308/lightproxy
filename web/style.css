@@ -351,3 +351,15 @@ button.block { width: 100%; justify-content: center; }
   line-height: 1.25;
 }
 .term-boot { color: #6b7d79; }
+
+/* ── 终端页：整页铺开，内嵌完整 Web 终端界面（xterm.js + 文件面板） ── */
+body.wide main { max-width: none; padding: 12px 14px 18px; }
+.term-frame {
+  display: block; width: 100%; height: calc(100vh - 108px); min-height: 560px;
+  border: 1px solid var(--line); border-radius: 12px; background: #0f1420;
+  box-shadow: 0 2px 10px rgba(22, 33, 31, .06);
+}
+@media (max-width: 640px) {
+  body.wide main { padding: 8px; }
+  .term-frame { height: calc(100vh - 96px); min-height: 480px; border-radius: 10px; }
+}

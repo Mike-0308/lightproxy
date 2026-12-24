@@ -91,16 +91,16 @@ func TestKnockDenyLogCooldown(t *testing.T) {
 	}
 }
 
-func TestKnockRequiredDependsOnEntry(t *testing.T) {
+func TestKnockRequiredIndependentOfEntry(t *testing.T) {
 	c := DefaultConfig()
 	c.Security.KnockForward = boolPtr(true)
 	c.Security.EntryPath = ""
-	if c.knockRequired() {
-		t.Error("没有安全入口时敲门不应生效")
+	if !c.knockRequired() {
+		t.Error("敲门由面板登录成功触发，没有安全入口也应生效")
 	}
 	c.Security.EntryPath = "/x7k2m"
 	if !c.knockRequired() {
-		t.Error("入口 + 开关都齐时应生效")
+		t.Error("开关打开时就应生效")
 	}
 	c.Security.KnockForward = boolPtr(false)
 	if c.knockRequired() {

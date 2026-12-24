@@ -50,14 +50,15 @@ type SecurityConfig struct {
 	// AllowLoopback 已废弃（内网与本机回环始终放行），仅为兼容旧配置文件保留。
 	AllowLoopback bool     `json:"allowLoopback,omitempty"`
 	ExtraHosts    []string `json:"extraHosts,omitempty"`
-	// EntryPath 是「安全入口」路径，例如 /xxxx。
-	// 填了以后外网必须带上这个前缀才能访问，直接访问域名根路径一律 404；
-	// 内网来源不受影响，免得自己在家里也被挡住。
+	// EntryPath 是管理面板专属的「安全入口」路径，例如 /xxxx。
+	// 只保护上游指向 admin.listen 的反代规则（也就是 lightproxy 自己的面板）：
+	// 外网进面板必须带上这个前缀，直接访问面板域名根路径一律 404；业务反代规则
+	// 不受影响，按域名直接访问。内网来源不受影响，免得自己在家里也被挡住。
 	EntryPath string `json:"entryPath,omitempty"`
 	// KnockForward 开启「转发端口敲门放行」：用户态转发的端口不再对任何人响应，
-	// 只有浏览器先通过一次安全入口的来源网络才放行（按来源 /64 记录，IPv4 按单个
-	// IP），名单外的连接接受后立即断开，扫描器识别不出端口后面的服务。
-	// 依赖 EntryPath（没配入口路径时此项不生效），有效期与入口票据一致（7 天）。
+	// 只有成功登录管理面板的来源网络才放行（按来源 /64 记录，IPv4 按单个 IP，
+	// 7 天有效），名单外的连接接受后立即断开，扫描器识别不出端口后面的服务。
+	// 只访问入口路径或拿到入口票据不算敲门，必须有面板登录密码。
 	// 用指针是为了区分「没配过」和「明确关掉」：缺省开启，老配置文件里没有这个
 	// 字段时也是开启状态，避免升级后转发端口忽然对全网裸奔。
 	KnockForward *bool `json:"knockForward,omitempty"`
@@ -68,9 +69,10 @@ func (c *Config) knockOn() bool {
 	return c.Security.KnockForward == nil || *c.Security.KnockForward
 }
 
-// knockRequired 返回转发端口是否需要敲门放行（敲门开关依赖安全入口）。
+// knockRequired 返回转发端口是否需要敲门放行。
+// 敲门由「面板登录成功」触发，与是否配置安全入口无关。
 func (c *Config) knockRequired() bool {
-	return c.knockOn() && c.Security.EntryPath != ""
+	return c.knockOn()
 }
 
 func boolPtr(v bool) *bool { return &v }
@@ -203,8 +205,7 @@ func DefaultConfig() *Config {
 		},
 		ACME:    ACMEConfig{CA: "letsencrypt", KeyType: "ec256", RenewDays: 30},
 		Forward: ForwardConfig{Backend: "auto"},
-		// 敲门默认开启：转发端口对「先访问过安全入口」的来源才响应。
-		// 没配入口路径时它不生效（见 knockRequired），不会凭空挡住谁。
+		// 敲门默认开启：转发端口只对「成功登录过管理面板」的来源网络响应。
 		Security: SecurityConfig{AllowLoopback: true, KnockForward: boolPtr(true)},
 		Runtime:  RuntimeConfig{MemLimitMB: 32, AccessLog: false},
 		// 唤醒只有 UDP，没有常驻开销，默认开着。

@@ -283,14 +283,22 @@ func TestEntryCookie(t *testing.T) {
 	}
 }
 
-// 走入口时种票据，方便入口内的应用继续加载自己的静态资源。
+// 走入口时种票据，方便面板页面继续加载自己的静态资源。
 func TestEntrySetsCookie(t *testing.T) {
 	cfg := DefaultConfig()
 	cfg.Security.EntryPath = "/entry"
-	a := &App{cfg: cfg}
-	a.proxy.Store(&Proxy{})
+	cfg.Proxy = []Rule{{
+		Name: "管理面板", Hosts: []string{"panel.example.com"}, Path: "/",
+		Target: "http://127.0.0.1:18080",
+	}}
+	a := &App{cfg: cfg, logs: NewLogBuffer(16, ""), entry: newEntryGuard()}
+	p, err := NewProxy(cfg, a.logs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.proxy.Store(p)
 
-	req := newReq("lightproxy.example.com:8686", "198.51.100.9:1234")
+	req := newReq("panel.example.com:8686", "198.51.100.9:1234")
 	req.URL.Path = "/entry"
 	rec := httptest.NewRecorder()
 	a.proxyHandler().ServeHTTP(rec, req)
@@ -300,7 +308,7 @@ func TestEntrySetsCookie(t *testing.T) {
 	}
 	// 根路径不该种
 	rec2 := httptest.NewRecorder()
-	a.proxyHandler().ServeHTTP(rec2, newReq("lightproxy.example.com:8686", "198.51.100.9:1234"))
+	a.proxyHandler().ServeHTTP(rec2, newReq("panel.example.com:8686", "198.51.100.9:1234"))
 	if len(rec2.Result().Cookies()) != 0 {
 		t.Error("被拦下的请求不该种 cookie")
 	}
@@ -342,19 +350,36 @@ func TestPlainRequestOnTLSPortRedirects(t *testing.T) {
 		t.Errorf("IP 访问不应跳转，得到 %s", rec3.Header().Get("Location"))
 	}
 
-	// 开了安全入口后，明文请求没带入口路径也要 404，且不泄露跳转地址
+	// 开了安全入口后：业务域名照常直接跳 https；只有面板域名没带入口路径才 404
 	cfg.Security.EntryPath = "/entry"
+	cfg.Proxy = []Rule{{
+		Name: "管理面板", Hosts: []string{"panel.example.com"}, Path: "/",
+		Target: "http://127.0.0.1:18080",
+	}}
+	p, err := NewProxy(cfg, NewLogBuffer(16, ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.proxy.Store(p)
+	a.entry = newEntryGuard()
+
 	rec4 := httptest.NewRecorder()
-	a.plainOnTLSHandler().ServeHTTP(rec4, newReq("lightproxy.example.com:8686", "198.51.100.9:1234"))
+	a.plainOnTLSHandler().ServeHTTP(rec4, newReq("panel.example.com:8686", "198.51.100.9:1234"))
 	if rec4.Code != http.StatusNotFound {
-		t.Errorf("没走入入口应 404，得到 %d", rec4.Code)
+		t.Errorf("面板没走入口应 404，得到 %d", rec4.Code)
 	}
 	rec5 := httptest.NewRecorder()
-	req5 := newReq("lightproxy.example.com:8686", "198.51.100.9:1234")
+	req5 := newReq("panel.example.com:8686", "198.51.100.9:1234")
 	req5.URL.Path = "/entry/nas"
 	a.plainOnTLSHandler().ServeHTTP(rec5, req5)
-	if want := "https://lightproxy.example.com:8686/entry/nas"; rec5.Header().Get("Location") != want {
+	if want := "https://panel.example.com:8686/entry/nas"; rec5.Header().Get("Location") != want {
 		t.Errorf("入口跳转 Location 期望 %s，得到 %s", want, rec5.Header().Get("Location"))
+	}
+	// 业务域名不受安全入口影响，照常 307
+	rec6 := httptest.NewRecorder()
+	a.plainOnTLSHandler().ServeHTTP(rec6, newReq("lightproxy.example.com:8686", "198.51.100.9:1234"))
+	if rec6.Code != http.StatusTemporaryRedirect {
+		t.Errorf("业务域名应直接 307，得到 %d", rec6.Code)
 	}
 }
 

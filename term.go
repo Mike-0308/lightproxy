@@ -1,16 +1,21 @@
 package main
 
-// Web 终端：浏览器 ↔ WebSocket ↔ 会话 ↔ PTY（或 SSH）。
+// Web 终端：浏览器 ↔ WebSocket ↔ 会话 ↔ PTY / SSH / Telnet。
 //
 // 关键点是「会话保持」：WebSocket 断掉（关页面、手机锁屏、切网络、Wi-Fi 掉线）
-// 不销毁 shell，只把连接解绑；重新打开页面时按 id 接回去，先补发最近的输出，
+// 不销毁 shell，只把连接解绑；重新打开页面时按 sid 接回去，先补发最近的输出，
 // 再接着实时推。断开超过 keepMin 分钟才真正回收。
 //
-// 这里不做屏幕状态同步（那是 tmux 的活儿），只保证「进程还活着 + 最近的输出还在」，
-// 所以重连后看到的是最后 128KB 原始字节，前面的滚屏内容不保留。
+// 会话可以同时被多个页面/标签观看（多个 WebSocket 订阅同一会话），
+// 所有输出按原顺序广播；每个会话保留最近 512KB 的原始字节用于重连回放。
+// 传输格式与原来的 fn-webterm 一致：服务端发 JSON 文本帧
+// （attach / output(base64) / status / error），客户端发 JSON
+// （input(base64) / resize / ping / detach）。
 
 import (
+	"bytes"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -19,6 +24,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os/exec"
 	"sort"
 	"strconv"
 	"strings"
@@ -26,11 +32,12 @@ import (
 	"time"
 )
 
-const termScrollback = 128 << 10 // 每个会话保留的最近输出
+const termScrollback = 512 << 10 // 每个会话保留的最近输出
 
 type termSession struct {
 	id      string
-	kind    string // local | ssh
+	connID  string
+	kind    string // local | ssh | telnet
 	title   string
 	created time.Time
 
@@ -39,10 +46,16 @@ type termSession struct {
 	rows     uint16
 	cols     uint16
 	buf      []byte
+	// 备用屏幕（vim / top / less / tmux 等全屏 TUI）追踪：
+	// 进入备用屏后只回放进入之后的内容，并在前面补上重新进入备用屏的序列。
+	alt      bool
+	altStart int
 	in       io.Writer
-	ws       *wsConn
-	exited   bool
-	exitMsg  string
+	viewers  map[*wsConn]struct{}
+	exited       bool
+	exitCode     int
+	exitMsg      string
+	exitNotified bool // 是否已经把 status(alive=false) 写给观看者
 
 	resizeFn func(rows, cols uint16)
 	onExit   func() // 关 pty、杀进程、断开 ssh；只会执行一次
@@ -50,9 +63,10 @@ type termSession struct {
 }
 
 type termHub struct {
-	mu   sync.Mutex
-	list map[string]*termSession
-	logs *LogBuffer
+	mu    sync.Mutex
+	list  map[string]*termSession
+	logs  *LogBuffer
+	conns *termConnStore // 解密 SSH 凭据用，在 NewApp 里注入
 }
 
 func newTermHub(logs *LogBuffer) *termHub {
@@ -69,66 +83,132 @@ func newTermID() string {
 
 /* ---------- 会话本体 ---------- */
 
-// appendOut 把终端输出追加进回放缓冲，顺带推给当前连接。
+func jsonText(v any) []byte {
+	b, _ := json.Marshal(v)
+	return b
+}
+
+func outputFrame(p []byte) []byte {
+	return jsonText(map[string]any{
+		"type": "output",
+		"b64":  base64.StdEncoding.EncodeToString(p),
+	})
+}
+
+// appendOut 把终端输出追加进回放缓冲，顺带推给所有观看者。
 // 写连接放在锁内，保证「回放快照 + 后续实时数据」不会乱序。
 func (s *termSession) appendOut(p []byte) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.buf = append(s.buf, p...)
+	// 追踪备用屏幕切换（以本块中最后一次切换为准）
+	if len(p) > 0 {
+		base := len(s.buf) - len(p)
+		last, entering := -1, false
+		if i := bytes.LastIndex(p, []byte("\x1b[?1049h")); i > last {
+			last, entering = i, true
+		}
+		if i := bytes.LastIndex(p, []byte("\x1b[?47h")); i > last {
+			last, entering = i, true
+		}
+		if i := bytes.LastIndex(p, []byte("\x1b[?1049l")); i > last {
+			last, entering = i, false
+		}
+		if i := bytes.LastIndex(p, []byte("\x1b[?47l")); i > last {
+			last, entering = i, false
+		}
+		if last >= 0 {
+			if entering {
+				s.alt = true
+				s.altStart = base + last
+			} else {
+				s.alt = false
+				s.altStart = 0
+			}
+		}
+	}
 	if len(s.buf) > termScrollback {
 		drop := len(s.buf) - termScrollback
 		s.buf = append(s.buf[:0], s.buf[drop:]...)
-	}
-	if s.ws != nil {
-		s.ws.setWriteDeadline(10 * time.Second)
-		if err := s.ws.WriteMessage(wsBinary, p); err != nil {
-			s.dropWS()
+		if s.altStart > 0 {
+			s.altStart -= drop
+			if s.altStart < 0 {
+				s.altStart = 0
+			}
 		}
 	}
-}
-
-// dropWS 在持锁状态下调用。
-func (s *termSession) dropWS() {
-	if s.ws != nil {
-		_ = s.ws.Close()
-		s.ws = nil
+	if len(s.viewers) == 0 {
+		return
+	}
+	frame := outputFrame(p)
+	for ws := range s.viewers {
+		ws.setWriteDeadline(10 * time.Second)
+		if err := ws.WriteMessage(wsText, frame); err != nil {
+			delete(s.viewers, ws)
+			_ = ws.Close()
+		}
+	}
+	if len(s.viewers) == 0 {
 		s.lastUsed = time.Now()
 	}
 }
 
-// attach 把连接接到会话上，返回需要补发的历史输出。
-func (s *termSession) attach(ws *wsConn, rows, cols uint16) {
+// attach 把连接接到会话上并补发历史输出。会话已结束或写失败返回 false。
+// 所有写操作都在持锁状态下完成，避免和 appendOut 交叉导致回放乱序。
+func (s *termSession) attach(ws *wsConn, rows, cols uint16) bool {
 	s.mu.Lock()
-	if s.ws != nil {
-		_ = s.ws.Close()
+	defer s.mu.Unlock()
+	if s.exited {
+		return false
 	}
-	s.ws = ws
-	s.lastUsed = time.Now()
-	// 客户端窗口尺寸比会话原来大，就跟着改，否则重连后 vi/top 会画歪
-	if rows > 0 && cols > 0 {
-		if rows != s.rows || cols != s.cols {
-			s.rows, s.cols = rows, cols
-			if s.resizeFn != nil {
-				s.resizeFn(rows, cols)
-			}
+	if s.viewers == nil {
+		s.viewers = map[*wsConn]struct{}{}
+	}
+	if rows > 0 && cols > 0 && (rows != s.rows || cols != s.cols) {
+		s.rows, s.cols = rows, cols
+		if s.resizeFn != nil {
+			s.resizeFn(rows, cols)
 		}
 	}
-	replay := append([]byte(nil), s.buf...)
-	exited, msg := s.exited, s.exitMsg
-	s.mu.Unlock()
+	s.viewers[ws] = struct{}{}
+	s.lastUsed = time.Now()
 
-	if len(replay) > 0 {
-		_ = ws.WriteMessage(wsBinary, replay)
+	info := s.infoLocked()
+	replay := s.buf
+	prefix := []byte(nil)
+	if s.alt {
+		start := s.altStart
+		if start < 0 || start > len(replay) {
+			start = 0
+		}
+		replay = replay[start:]
+		prefix = []byte("\x1b[?1049h\x1b[2J")
 	}
-	if exited {
-		sendExit(ws, msg)
+	ws.setWriteDeadline(10 * time.Second)
+	if err := ws.WriteMessage(wsText, jsonText(map[string]any{"type": "attach", "session": info})); err != nil {
+		delete(s.viewers, ws)
+		return false
 	}
+	if len(replay) > 0 || len(prefix) > 0 {
+		out := make([]byte, 0, len(prefix)+len(replay))
+		out = append(out, prefix...)
+		out = append(out, replay...)
+		if err := ws.WriteMessage(wsText, outputFrame(out)); err != nil {
+			delete(s.viewers, ws)
+			return false
+		}
+	}
+	if err := ws.WriteMessage(wsText, []byte(`{"type":"status","alive":true}`)); err != nil {
+		delete(s.viewers, ws)
+		return false
+	}
+	return true
 }
 
 func (s *termSession) detach(ws *wsConn) {
 	s.mu.Lock()
-	if s.ws == ws {
-		s.ws = nil
+	if _, ok := s.viewers[ws]; ok {
+		delete(s.viewers, ws)
 		s.lastUsed = time.Now()
 	}
 	s.mu.Unlock()
@@ -159,20 +239,24 @@ func (s *termSession) resize(rows, cols uint16) {
 	}
 }
 
-func (s *termSession) finish(msg string) {
+// finish 标记会话结束，把 status(alive=false) 推给所有观看者。
+// 这里不主动关闭 WebSocket：前端收到 status 后停在「会话已结束」，
+// 若贸然断开它会触发自动重连、在后台不断新建会话。
+// 写帧在持锁状态下完成，保证和 close() 不会出现「连接已关、状态没发出去」的竞态。
+func (s *termSession) finish(code int, msg string) {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.exited {
-		s.mu.Unlock()
 		return
 	}
 	s.exited = true
+	s.exitCode = code
 	s.exitMsg = msg
-	ws := s.ws
-	s.ws = nil
-	s.mu.Unlock()
-	if ws != nil {
-		sendExit(ws, msg)
-		_ = ws.Close()
+	s.exitNotified = true
+	frame := jsonText(map[string]any{"type": "status", "alive": false, "exit_code": code})
+	for ws := range s.viewers {
+		ws.setWriteDeadline(5 * time.Second)
+		_ = ws.WriteMessage(wsText, frame)
 	}
 }
 
@@ -183,28 +267,53 @@ func (s *termSession) close() {
 		}
 	})
 	s.mu.Lock()
-	ws := s.ws
-	s.ws = nil
+	s.exited = true
+	viewers := s.viewers
+	s.viewers = nil
+	notify := !s.exitNotified
+	s.exitNotified = true
+	code := s.exitCode
 	s.mu.Unlock()
-	if ws != nil {
+	if notify {
+		// 被手动结束或被回收时也告诉前端一声，避免它以为是掉线而自动重连
+		frame := jsonText(map[string]any{"type": "status", "alive": false, "exit_code": code})
+		for ws := range viewers {
+			ws.setWriteDeadline(5 * time.Second)
+			_ = ws.WriteMessage(wsText, frame)
+		}
+	}
+	for ws := range viewers {
 		_ = ws.Close()
 	}
 }
 
-func (s *termSession) info(detachedAllowed bool) map[string]any {
+func (s *termSession) infoLocked() map[string]any {
+	label := s.title
+	return map[string]any{
+		"sid":         s.id,
+		"conn_id":     s.connID,
+		"label":       label,
+		"kind":        s.kind,
+		"alive":       !s.exited,
+		"created":     s.created.Unix(),
+		"last_active": s.lastUsed.Unix(),
+		"cols":        s.cols,
+		"rows":        s.rows,
+		"alt_screen":  s.alt,
+		"exit_code":   s.exitCode,
+		"viewers":     len(s.viewers),
+		// 兼容旧字段名
+		"id":       s.id,
+		"title":    s.title,
+		"attached": len(s.viewers) > 0,
+		"exited":   s.exited,
+	}
+}
+
+func (s *termSession) info() map[string]any {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return map[string]any{
-		"id":       s.id,
-		"kind":     s.kind,
-		"title":    s.title,
-		"created":  s.created,
-		"lastUsed": s.lastUsed,
-		"attached": s.ws != nil,
-		"exited":   s.exited,
-		"rows":     s.rows,
-		"cols":     s.cols,
-	}
+	return s.infoLocked()
 }
 
 /* ---------- 会话管理 ---------- */
@@ -241,7 +350,7 @@ func (h *termHub) snapshot() []map[string]any {
 	sort.Slice(items, func(i, j int) bool { return items[i].created.Before(items[j].created) })
 	out := make([]map[string]any, 0, len(items))
 	for _, s := range items {
-		out = append(out, s.info(true))
+		out = append(out, s.info())
 	}
 	return out
 }
@@ -276,8 +385,8 @@ func (h *termHub) reapIdle(keep time.Duration) {
 	h.mu.Lock()
 	for id, s := range h.list {
 		s.mu.Lock()
-		idle := s.ws == nil && now.Sub(s.lastUsed) > keep
-		exited := s.exited && s.ws == nil
+		idle := len(s.viewers) == 0 && now.Sub(s.lastUsed) > keep
+		exited := s.exited && len(s.viewers) == 0
 		s.mu.Unlock()
 		if exited {
 			dead = append(dead, victim{id, "已退出"})
@@ -299,7 +408,7 @@ func (h *termHub) evictOldest() bool {
 	var oldest *termSession
 	for _, s := range h.list {
 		s.mu.Lock()
-		free := s.ws == nil
+		free := len(s.viewers) == 0
 		s.mu.Unlock()
 		if !free {
 			continue
@@ -318,8 +427,8 @@ func (h *termHub) evictOldest() bool {
 }
 
 // pump 把会话输出搬进缓冲，读到 EOF 就收尾。
-func (h *termHub) pump(s *termSession, src io.Reader, label string) {
-	buf := make([]byte, 8192)
+func (h *termHub) pump(s *termSession, src io.Reader, label string, waitExit func() int) {
+	buf := make([]byte, 32768)
 	for {
 		n, err := src.Read(buf)
 		if n > 0 {
@@ -329,68 +438,194 @@ func (h *termHub) pump(s *termSession, src io.Reader, label string) {
 			break
 		}
 	}
-	s.finish("会话已结束")
+	code := 0
+	if waitExit != nil {
+		code = waitExit()
+	}
+	s.finish(code, "会话已结束")
 	h.logs.Infof("终端会话结束：%s（%s）", label, s.id)
 }
 
-func (h *termHub) createLocal(shell string, rows, cols uint16) (s *termSession, err error) {
-	if shell == "" {
-		shell = "/bin/sh"
+// connLabel 是会话列表里显示的名字。
+func connLabel(c *TermConnection) string {
+	if n := strings.TrimSpace(c.Name); n != "" {
+		return n
 	}
-	cmd, ptmx, err := startShell(shell, rows, cols)
+	switch c.Type {
+	case "ssh", "telnet":
+		u := c.User
+		if u == "" {
+			u = "root"
+		}
+		return fmt.Sprintf("%s@%s", u, c.Host)
+	case "local":
+		if s := strings.TrimSpace(c.Shell); s != "" {
+			return s
+		}
+		return "本机 Shell"
+	}
+	return "终端"
+}
+
+/* ---------- 会话创建 ---------- */
+
+// splitArgs 把 "/bin/bash -l" 这类 shell 字符串拆成 argv，支持单双引号与反斜杠。
+func splitArgs(line string) []string {
+	var (
+		out   []string
+		cur   strings.Builder
+		quote byte
+		has   bool
+	)
+	flush := func() {
+		if has {
+			out = append(out, cur.String())
+			cur.Reset()
+			has = false
+		}
+	}
+	for i := 0; i < len(line); i++ {
+		c := line[i]
+		switch {
+		case quote != 0:
+			if c == quote {
+				quote = 0
+			} else if c == '\\' && quote == '"' && i+1 < len(line) {
+				i++
+				cur.WriteByte(line[i])
+			} else {
+				cur.WriteByte(c)
+			}
+			has = true
+		case c == '\'' || c == '"':
+			quote = c
+			has = true
+		case c == '\\' && i+1 < len(line):
+			i++
+			cur.WriteByte(line[i])
+			has = true
+		case c == ' ' || c == '\t' || c == '\r' || c == '\n':
+			flush()
+		default:
+			cur.WriteByte(c)
+			has = true
+		}
+	}
+	flush()
+	return out
+}
+
+func (h *termHub) createLocal(c *TermConnection, rows, cols uint16) (*termSession, error) {
+	shellStr := strings.TrimSpace(c.Shell)
+	if shellStr == "" {
+		sh := detectShells()
+		if len(sh) == 0 {
+			return nil, errors.New("本机找不到可用的 shell")
+		}
+		shellStr = sh[0]
+	}
+	argv := splitArgs(shellStr)
+	if len(argv) == 0 {
+		return nil, errors.New("shell 命令为空")
+	}
+
+	cmd, ptmx, err := startShell(argv, strings.TrimSpace(c.User), rows, cols)
 	if err != nil {
 		return nil, err
 	}
-	s = &termSession{
-		id: newTermID(), kind: "local", title: shell, created: time.Now(),
+	var (
+		waitOnce sync.Once
+		code     int
+	)
+	waitFn := func() int {
+		waitOnce.Do(func() {
+			err := cmd.Wait()
+			if err == nil {
+				code = 0
+				return
+			}
+			var ee *exec.ExitError
+			if errors.As(err, &ee) {
+				code = ee.ExitCode()
+			} else if cmd.ProcessState != nil {
+				code = cmd.ProcessState.ExitCode()
+			}
+		})
+		return code
+	}
+	title := connLabel(c)
+	s := &termSession{
+		id: newTermID(), connID: c.ID, kind: "local", title: title, created: time.Now(),
 		lastUsed: time.Now(), rows: rows, cols: cols, in: ptmx,
-		resizeFn: func(r, c uint16) { resizePTY(ptmx, r, c) },
+		resizeFn: func(r, cc uint16) { resizePTY(ptmx, r, cc) },
 		onExit: func() {
 			_ = ptmx.Close()
 			if cmd.Process != nil {
 				_ = cmd.Process.Kill()
 			}
-			_ = cmd.Wait()
+			waitFn()
 		},
 	}
 	h.add(s)
-	go h.pump(s, ptmx, shell)
+	go h.pump(s, ptmx, title, waitFn)
 	return s, nil
 }
 
-func (h *termHub) createSSH(c SSHConn, rows, cols uint16) (s *termSession, err error) {
-	st, err := startSSH(c, rows, cols)
+func (h *termHub) createSSH(c *TermConnection, rows, cols uint16) (*termSession, error) {
+	if h.conns == nil {
+		return nil, errors.New("连接存储未初始化")
+	}
+	password, keyText, keyPass := h.conns.secrets(c)
+	st, err := startSSHConn(c, password, keyText, keyPass, rows, cols)
 	if err != nil {
 		return nil, err
 	}
-	title := fmt.Sprintf("%s@%s", c.User, c.Host)
-	if c.Name != "" {
-		title = c.Name
-	}
-	s = &termSession{
-		id: newTermID(), kind: "ssh", title: title, created: time.Now(),
+	title := connLabel(c)
+	s := &termSession{
+		id: newTermID(), connID: c.ID, kind: "ssh", title: title, created: time.Now(),
 		lastUsed: time.Now(), rows: rows, cols: cols, in: st.stdin,
 		resizeFn: st.resize,
 		onExit:   st.close,
 	}
 	h.add(s)
-	go h.pump(s, st.stdout, "ssh "+title)
+	go h.pump(s, st.stdout, "ssh "+title, nil)
 	return s, nil
 }
 
-/* ---------- HTTP 接口 ---------- */
-
-type termMsg struct {
-	Type string `json:"type"`
-	Rows uint16 `json:"rows,omitempty"`
-	Cols uint16 `json:"cols,omitempty"`
+func (h *termHub) createTelnet(c *TermConnection, rows, cols uint16) (*termSession, error) {
+	st, err := startTelnet(c.Host, c.Port, rows, cols)
+	if err != nil {
+		return nil, err
+	}
+	title := connLabel(c)
+	s := &termSession{
+		id: newTermID(), connID: c.ID, kind: "telnet", title: title, created: time.Now(),
+		lastUsed: time.Now(), rows: rows, cols: cols, in: st,
+		resizeFn: st.resize,
+		onExit:   st.close,
+	}
+	h.add(s)
+	go h.pump(s, st.outR, "telnet "+title, nil)
+	return s, nil
 }
 
-func sendExit(ws *wsConn, msg string) {
-	b, _ := json.Marshal(map[string]any{"type": "exit", "msg": msg})
-	ws.setWriteDeadline(5 * time.Second)
-	_ = ws.WriteMessage(wsText, b)
+func (h *termHub) createFromConn(c *TermConnection, rows, cols uint16) (*termSession, error) {
+	if c == nil {
+		return nil, errors.New("连接不存在")
+	}
+	switch c.Type {
+	case "local":
+		return h.createLocal(c, rows, cols)
+	case "ssh":
+		return h.createSSH(c, rows, cols)
+	case "telnet":
+		return h.createTelnet(c, rows, cols)
+	default:
+		return nil, fmt.Errorf("不支持的连接类型: %s", c.Type)
+	}
 }
+
+/* ---------- 访问控制辅助 ---------- */
 
 // termAllowed 检查总开关与来源限制。终端等于面板后的 root shell，
 // 默认只允许内网来源打开，公网来源一律 403。
@@ -400,11 +635,11 @@ func sendExit(ws *wsConn, msg string) {
 func (a *App) termAllowed(w http.ResponseWriter, r *http.Request) bool {
 	cfg := a.Config()
 	if !cfg.Term.Enable {
-		writeJSON(w, http.StatusForbidden, map[string]any{"error": "终端功能已关闭，请在设置里打开"})
+		termFail(w, http.StatusForbidden, "终端功能已关闭，请在设置里打开")
 		return false
 	}
 	if cfg.Term.LANOnly && !isLANAddr(realClientIP(r)) {
-		writeJSON(w, http.StatusForbidden, map[string]any{"error": "终端只允许内网访问；要在公网用请关掉「仅内网」"})
+		termFail(w, http.StatusForbidden, "终端只允许内网访问；要在公网用请关掉「仅内网」")
 		return false
 	}
 	return true
@@ -435,201 +670,12 @@ func originOK(r *http.Request) bool {
 		return false
 	}
 	want := r.Host
-	if isLoopbackAddr(r.RemoteAddr) {
+	if isLocalAddr(r.RemoteAddr) {
 		if fh := r.Header.Get("X-Forwarded-Host"); fh != "" {
 			want = fh
 		}
 	}
 	return strings.EqualFold(hostOnly(u.Host), hostOnly(want))
-}
-
-// handleTermInfo 返回前端渲染界面需要的静态信息。
-func (a *App) handleTermInfo(w http.ResponseWriter, r *http.Request) {
-	cfg := a.Config()
-	type sshBrief struct {
-		Name string `json:"name"`
-		Host string `json:"host"`
-		User string `json:"user"`
-	}
-	list := make([]sshBrief, 0, len(cfg.Term.SSH))
-	for _, c := range cfg.Term.SSH {
-		list = append(list, sshBrief{Name: c.Name, Host: c.Host, User: c.User})
-	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"enable":       cfg.Term.Enable,
-		"lanOnly":      cfg.Term.LANOnly,
-		"keepMin":      cfg.Term.KeepMin,
-		"maxSessions":  cfg.Term.MaxSessions,
-		"defaultShell": cfg.Term.Shell,
-		"shells":       detectShells(),
-		"ssh":          list,
-		"lan":          isLANAddr(realClientIP(r)),
-	})
-}
-
-// handleTermSessions：GET 列表 / POST 新建 / DELETE 关闭。
-func (a *App) handleTermSessions(w http.ResponseWriter, r *http.Request) {
-	if r.Method == http.MethodGet {
-		writeJSON(w, http.StatusOK, map[string]any{"sessions": a.term.snapshot()})
-		return
-	}
-	if !a.termAllowed(w, r) {
-		return
-	}
-	cfg := a.Config()
-
-	switch r.Method {
-	case http.MethodDelete:
-		id := r.URL.Query().Get("id")
-		if a.term.get(id) == nil {
-			writeJSON(w, http.StatusNotFound, map[string]any{"error": "会话不存在"})
-			return
-		}
-		a.term.remove(id)
-		a.logs.Infof("终端会话已手动关闭：%s", id)
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
-
-	case http.MethodPost:
-		var req struct {
-			Kind  string `json:"kind"`
-			Shell string `json:"shell"`
-			Name  string `json:"name"`
-			Rows  uint16 `json:"rows"`
-			Cols  uint16 `json:"cols"`
-		}
-		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<14)).Decode(&req); err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "请求体不是合法 JSON"})
-			return
-		}
-		rows, cols := req.Rows, req.Cols
-		if rows == 0 {
-			rows = 30
-		}
-		if cols == 0 {
-			cols = 100
-		}
-		if max := cfg.Term.MaxSessions; max > 0 && a.term.count() >= max {
-			// 先腾一个空闲会话出来，还满就拒绝
-			a.term.evictOldest()
-			if a.term.count() >= max {
-				writeJSON(w, http.StatusTooManyRequests,
-					map[string]any{"error": fmt.Sprintf("会话数已达上限 %d，先关掉不用的会话", max)})
-				return
-			}
-		}
-
-		var (
-			s   *termSession
-			err error
-		)
-		switch req.Kind {
-		case "local":
-			shell := req.Shell
-			if shell == "" {
-				shell = cfg.Term.Shell
-			}
-			if shell == "" {
-				sh := detectShells()
-				if len(sh) == 0 {
-					writeJSON(w, http.StatusBadRequest, map[string]any{"error": "本机找不到可用的 shell"})
-					return
-				}
-				shell = sh[0]
-			}
-			s, err = a.term.createLocal(shell, rows, cols)
-		case "ssh":
-			var conn *SSHConn
-			for i := range cfg.Term.SSH {
-				if cfg.Term.SSH[i].Name == req.Name {
-					conn = &cfg.Term.SSH[i]
-					break
-				}
-			}
-			if conn == nil {
-				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "没有这条 SSH 连接: " + req.Name})
-				return
-			}
-			s, err = a.term.createSSH(*conn, rows, cols)
-		default:
-			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "kind 只能是 local 或 ssh"})
-			return
-		}
-		if err != nil {
-			a.logs.Errorf("终端会话创建失败: %v", err)
-			writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
-			return
-		}
-		a.logs.Infof("终端会话已创建：%s（%s）", s.title, s.id)
-		writeJSON(w, http.StatusOK, map[string]any{"id": s.id, "title": s.title})
-
-	default:
-		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
-	}
-}
-
-// handleTermWS 接管连接：先补历史输出，然后双向转发。
-func (a *App) handleTermWS(w http.ResponseWriter, r *http.Request) {
-	if !a.termAllowed(w, r) {
-		return
-	}
-	if !originOK(r) {
-		a.logs.Warnf("终端 WebSocket 被跨站请求拦截，来源 %s，Origin %q", realClientIP(r), r.Header.Get("Origin"))
-		http.Error(w, "Origin 不匹配，拒绝建立终端连接", http.StatusForbidden)
-		return
-	}
-	s := a.term.get(r.URL.Query().Get("id"))
-	if s == nil {
-		http.Error(w, "会话不存在或已回收", http.StatusNotFound)
-		return
-	}
-	var rows, cols uint16
-	if v, err := strconv.Atoi(r.URL.Query().Get("rows")); err == nil && v > 0 && v < 500 {
-		rows = uint16(v)
-	}
-	if v, err := strconv.Atoi(r.URL.Query().Get("cols")); err == nil && v > 0 && v < 1000 {
-		cols = uint16(v)
-	}
-	ws, err := upgradeWS(w, r)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
-		return
-	}
-	defer ws.Close()
-
-	s.attach(ws, rows, cols)
-	defer s.detach(ws)
-
-	// 断线后要不要销毁，看 keepMin：0 表示断开即回收
-	defer func() {
-		if cfg := a.Config(); cfg.Term.KeepMin <= 0 {
-			a.term.remove(s.id)
-			a.logs.Infof("终端会话已关闭（不保活）：%s", s.id)
-			return
-		}
-	}()
-
-	for {
-		op, data, err := ws.ReadMessage()
-		if err != nil {
-			return
-		}
-		switch op {
-		case wsBinary:
-			s.write(data)
-		case wsText:
-			var m termMsg
-			if json.Unmarshal(data, &m) != nil {
-				continue
-			}
-			switch m.Type {
-			case "resize":
-				s.resize(m.Rows, m.Cols)
-			case "ping":
-				ws.setWriteDeadline(5 * time.Second)
-				_ = ws.WriteMessage(wsText, []byte(`{"type":"pong"}`))
-			}
-		}
-	}
 }
 
 // normalizeTerm 校验终端与唤醒配置。放在 config.go 的 Normalize 里调用。

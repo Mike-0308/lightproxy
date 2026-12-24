@@ -1,0 +1,124 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>轻代理 · 终端</title>
+  <link rel="stylesheet" href="vendor/xterm.css">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body class="booting">
+  <div class="app">
+    <header class="topbar">
+      <div class="brand">
+        <span class="logo">&gt;_</span>
+        <span class="brand-title">轻代理 · 终端</span>
+      </div>
+      <div class="topbar-actions">
+        <span id="statusPill" class="status-pill"><i></i>已连接</span>
+        <button class="btn ghost" id="btnSessions" title="后台会话">会话</button>
+        <button class="btn ghost" id="btnConnections" title="管理连接">连接管理</button>
+        <button class="btn ghost" id="btnQuick" title="快捷命令">快捷指令</button>
+        <button class="btn ghost" id="btnLock" title="访问密码">应用锁</button>
+        <div class="sep"></div>
+        <button class="btn ghost icon" id="btnFontMinus" title="缩小字号">A-</button>
+        <button class="btn ghost icon" id="btnFontPlus" title="放大字号">A+</button>
+        <button class="btn ghost icon" id="btnTheme" title="切换主题">◐</button>
+      </div>
+    </header>
+
+    <div class="workspace">
+      <aside class="sidebar" id="sidebar">
+        <div class="side-head">
+          <span>连接</span>
+          <button class="btn tiny" id="btnAddConn" title="新增连接">+</button>
+        </div>
+        <div class="conn-list" id="connList"></div>
+        <div class="side-head second">
+          <span>后台会话</span>
+          <button class="btn tiny" id="btnRefreshSessions" title="刷新会话">↻</button>
+        </div>
+        <div class="session-list" id="sessionList"></div>
+        <div class="side-foot" id="backendStatus">服务连接中…</div>
+      </aside>
+
+      <main class="main">
+        <div class="tabbar" id="tabbar">
+          <div class="tabs" id="tabs"></div>
+          <div class="tabbar-actions">
+            <button class="btn tiny ghost" id="btnNewTab" title="新建终端标签">+ 终端</button>
+            <button class="btn tiny ghost" id="btnToggleFiles" title="显示/隐藏文件面板">文件面板</button>
+          </div>
+        </div>
+
+        <div class="content" id="content">
+          <div class="terminal-area" id="terminalArea">
+            <div class="empty-state" id="emptyState">
+              <div class="empty-logo">&gt;_</div>
+              <div class="empty-title">选择一个连接开始</div>
+              <div class="empty-desc">支持本机 Shell、SSH 与 Telnet；关闭页面后任务继续运行，回来可随时重新接入。</div>
+              <button class="btn primary" id="btnQuickStart">打开本机 Shell</button>
+            </div>
+          </div>
+          <div class="splitter" id="splitter" title="拖动调整宽度"></div>
+          <section class="files-panel" id="filesPanel">
+            <div class="files-head">
+              <div class="files-title">
+                <span>文件</span>
+                <span class="files-conn" id="filesConnLabel">本机</span>
+              </div>
+              <div class="files-actions">
+                <button class="btn tiny ghost" id="btnFileUp" title="上级目录">↑</button>
+                <button class="btn tiny ghost" id="btnFileRefresh" title="刷新">↻</button>
+                <button class="btn tiny ghost" id="btnFileMkdir" title="新建文件夹">+目录</button>
+                <button class="btn tiny ghost" id="btnFileNew" title="新建文件">+文件</button>
+                <button class="btn tiny primary" id="btnFileUpload" title="上传文件">上传</button>
+                <input type="file" id="fileInput" multiple hidden>
+              </div>
+            </div>
+            <div class="pathbar" id="pathbar"></div>
+            <div class="file-list" id="fileList" tabindex="0"></div>
+            <div class="files-foot">
+              <span id="fileCount">0 项</span>
+              <span id="uploadHint">支持拖拽上传</span>
+            </div>
+          </section>
+        </div>
+
+        <div class="quickbar" id="quickbar"></div>
+      </main>
+    </div>
+  </div>
+
+  <div class="lock-screen" id="lockScreen">
+    <div class="lock-card" id="lockCard">
+      <div class="lock-logo">&gt;_</div>
+      <div class="lock-title">轻代理 · 终端</div>
+      <div class="lock-sub" id="lockSub">正在检查访问权限…</div>
+      <form class="lock-form hidden" id="lockForm" autocomplete="off">
+        <input type="password" id="lockInput" placeholder="请输入访问密码" autocomplete="current-password">
+        <button class="btn primary" id="lockSubmit" type="submit">解锁</button>
+      </form>
+      <div class="lock-err hidden" id="lockErr"></div>
+    </div>
+  </div>
+
+  <div class="modal-backdrop hidden" id="modalBackdrop">
+    <div class="modal" id="modal">
+      <div class="modal-head">
+        <h3 id="modalTitle">标题</h3>
+        <button class="btn ghost icon" id="btnModalClose">✕</button>
+      </div>
+      <div class="modal-body" id="modalBody"></div>
+      <div class="modal-foot" id="modalFoot"></div>
+    </div>
+  </div>
+
+  <div class="toast-wrap" id="toastWrap"></div>
+
+  <script src="vendor/xterm.js"></script>
+  <script src="vendor/addon-fit.js"></script>
+  <script src="vendor/addon-web-links.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

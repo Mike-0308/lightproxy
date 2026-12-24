@@ -30,7 +30,7 @@ var webFS embed.FS
 
 var webSub, _ = fs.Sub(webFS, "web")
 
-var version = "1.5.4"
+var version = "1.5.6"
 
 type App struct {
 	mu      sync.Mutex
@@ -51,6 +51,10 @@ type App struct {
 	login       *loginGuard
 	entry       *entryGuard
 	term        *termHub
+	termConns   *termConnStore
+	termAccess  *termAccess
+	termAuth    *termAuth
+	termFiles   *termFiles
 	needRestart bool
 	tlsActive   bool // 当前进程是否真的以 HTTPS 在跑（没有证书时先退回 HTTP）
 }
@@ -84,6 +88,20 @@ func NewApp(cfgPath string, cfg *Config, logs *LogBuffer) *App {
 		entry:    newEntryGuard(),
 	}
 	a.term = newTermHub(logs)
+	a.termConns = newTermConnStore(cfgPath, cfg.Term.SSH)
+	a.term.conns = a.termConns
+	// 旧版把 SSH 密码明文存在 config.json 的 term.ssh 里；迁移进加密的 term_conns.json 后清掉
+	if len(cfg.Term.SSH) > 0 {
+		cfg.Term.SSH = nil
+		if werr := SaveConfig(cfgPath, cfg); werr != nil {
+			logs.Warnf("清理 config.json 里的旧 SSH 明文失败: %v", werr)
+		} else {
+			logs.Infof("已把 %d 条旧 SSH 连接迁移到加密存储并清除 config.json 中的明文", len(a.termConns.list())-1)
+		}
+	}
+	a.termAccess = newTermAccess(cfgPath)
+	a.termAuth = newTermAuth()
+	a.termFiles = newTermFiles(a.termConns, logs)
 	p, err := NewProxy(cfg, logs)
 	if err == nil {
 		a.proxy.Store(p)
@@ -332,7 +350,10 @@ func (a *App) Start() error {
 		am.Start()
 	}
 	if cfg.Security.EntryPath != "" {
-		a.logs.Infof("安全入口已启用：外网访问需带上路径 %s（内网与本机不受限）", cfg.Security.EntryPath)
+		a.logs.Infof("安全入口已启用：仅保护管理面板，外网进面板需带上路径 %s（内网与本机不受限）", cfg.Security.EntryPath)
+	}
+	if cfg.knockOn() {
+		a.logs.Infof("转发端口敲门放行已启用：成功登录管理面板后自动放行来源网络（IPv4 /32、IPv6 /64，7 天）")
 	}
 	return nil
 }
@@ -403,9 +424,6 @@ func (a *App) applyForward(cfg *Config) error {
 	fc.LocalPorts = localForwardPorts(cfg)
 	// 敲门放行开关与转发解耦：只改开关不重建监听，不打断进行中的会话
 	SetKnockEnabled(cfg.knockRequired())
-	if cfg.knockOn() && cfg.Security.EntryPath == "" {
-		a.logs.Warnf("「转发端口敲门放行」需要先配置安全入口，当前未生效")
-	}
 	// 占用端口 = 反代/跳转端口 + 面板端口：转发规则撞上就整条跳过
 	fc.Occupied = append([]int{}, fc.LocalPorts...)
 	if _, portStr, err := net.SplitHostPort(cfg.Admin.Listen); err == nil {
@@ -416,7 +434,8 @@ func (a *App) applyForward(cfg *Config) error {
 	return a.forward.Apply(fc)
 }
 
-// proxyHandler 是反代入口：先过「安全入口」与「只允许域名访问」，再交给规则匹配。
+// proxyHandler 是反代入口：先过「只允许域名访问」；只有命中管理面板规则的
+// 请求才校验安全入口（业务反代规则按域名直接访问，不再被入口路径拦截）。
 func (a *App) proxyHandler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// HSTS：只在这条连接本身就是 TLS 时下发。浏览器记住之后，
@@ -426,24 +445,6 @@ func (a *App) proxyHandler() http.Handler {
 			w.Header().Set("Strict-Transport-Security", "max-age=15552000")
 		}
 		cfg := a.Config()
-		path, ok := a.guardedEntry(w, r)
-		if !ok {
-			return
-		}
-		// 通过安全入口的来源网络顺手完成「敲门」：转发的端口只对这个
-		// 网络前缀放行（内网/本机来源也在内，方便在家直连转发端口）。
-		knocks.record(r.RemoteAddr)
-		if path != r.URL.Path {
-			// 走的是安全入口：把前缀剥掉再按原规则匹配，
-			// 这样入口内的应用看到的仍然是 /、/api/... 这些它自己的路径。
-			r2 := *r
-			u := *r.URL
-			u.Path = path
-			u.RawPath = ""
-			r2.URL = &u
-			r = &r2
-			cfg.markEntryCookie(w, r)
-		}
 		if reason := cfg.allowProxyRequest(r); reason != "" {
 			denyHost(w, r, reason)
 			return
@@ -452,6 +453,25 @@ func (a *App) proxyHandler() http.Handler {
 		if p == nil {
 			http.Error(w, "服务未就绪", http.StatusServiceUnavailable)
 			return
+		}
+		// 安全入口只保护 lightproxy 自己的管理面板：面板通过与规则目标
+		// 指向 admin.listen 来识别（如 panel.example.com → 127.0.0.1:18080）。
+		if p.isPanelRequest(r, cfg.Security.EntryPath) {
+			path, ok := a.guardedEntry(w, r)
+			if !ok {
+				return
+			}
+			if path != r.URL.Path {
+				// 走的是安全入口：把前缀剥掉再按原规则匹配，
+				// 这样面板页面看到的仍然是 /、/api/... 这些它自己的路径。
+				r2 := *r
+				u := *r.URL
+				u.Path = path
+				u.RawPath = ""
+				r2.URL = &u
+				r = &r2
+				cfg.markEntryCookie(w, r)
+			}
 		}
 		p.ServeHTTP(w, r)
 	})
@@ -466,8 +486,12 @@ func (a *App) plainOnTLSHandler() http.Handler {
 	proxy := a.proxyHandler()
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		cfg := a.Config()
-		if _, ok := a.guardedEntry(w, r); !ok {
-			return
+		p := a.proxy.Load()
+		// 只有访问管理面板时才要求先过安全入口；业务域名 http:// 直接 307 到 https://
+		if p != nil && p.isPanelRequest(r, cfg.Security.EntryPath) {
+			if _, ok := a.guardedEntry(w, r); !ok {
+				return
+			}
 		}
 		host, port := splitHost(r.Host)
 		if host == "" || isIPHost(host) {
@@ -506,8 +530,14 @@ func (a *App) guardedAdmin() http.Handler {
 	inner := a.adminHandler()
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		h := w.Header()
-		h.Set("X-Frame-Options", "DENY")
-		h.Set("Content-Security-Policy", "frame-ancestors 'none'")
+		// 终端页以同源 iframe 嵌在面板里，必须允许同源嵌套；其余页面仍禁止被套住防点击劫持
+		if strings.HasPrefix(r.URL.Path, "/static/term/") {
+			h.Set("X-Frame-Options", "SAMEORIGIN")
+			h.Set("Content-Security-Policy", "frame-ancestors 'self'")
+		} else {
+			h.Set("X-Frame-Options", "DENY")
+			h.Set("Content-Security-Policy", "frame-ancestors 'none'")
+		}
 		h.Set("X-Content-Type-Options", "nosniff")
 		h.Set("Referrer-Policy", "same-origin")
 		cfg := a.Config()
@@ -723,11 +753,25 @@ func (a *App) adminHandler() http.Handler {
 	mux.HandleFunc("/api/reload", a.authed(a.handleReload))
 	mux.HandleFunc("/api/restart", a.authed(a.handleRestart))
 
-	// 网络唤醒与 Web 终端
+	// 网络唤醒与 Web 终端（完整版：连接管理、文件管理、应用锁）
 	mux.HandleFunc("/api/wol/wake", a.authed(a.handleWOLWake))
-	mux.HandleFunc("/api/term/info", a.authed(a.handleTermInfo))
-	mux.HandleFunc("/api/term/sessions", a.authed(a.handleTermSessions))
-	mux.HandleFunc("/api/term/ws", a.authed(a.handleTermWS))
+	mux.HandleFunc("/api/term/auth/status", a.authed(a.handleTermAuthStatus))
+	mux.HandleFunc("/api/term/auth/login", a.authed(a.handleTermAuthLogin))
+	mux.HandleFunc("/api/term/auth/setup", a.authed(a.handleTermAuthSetup))
+	mux.HandleFunc("/api/term/auth/logout", a.authed(a.handleTermAuthLogout))
+	mux.HandleFunc("/api/term/healthz", a.authed(a.handleTermHealthz))
+	mux.HandleFunc("/api/term/connections", a.termGated(a.handleTermConnections))
+	mux.HandleFunc("/api/term/sessions", a.termGated(a.handleTermSessions))
+	mux.HandleFunc("/api/term/sessions/close", a.termGated(a.handleTermSessionClose))
+	mux.HandleFunc("/api/term/ws", a.termGated(a.handleTermStream))
+	mux.HandleFunc("/api/term/files", a.termGated(a.handleTermFiles))
+	mux.HandleFunc("/api/term/files/read", a.termGated(a.handleTermFilesRead))
+	mux.HandleFunc("/api/term/files/write", a.termGated(a.handleTermFilesWrite))
+	mux.HandleFunc("/api/term/files/rename", a.termGated(a.handleTermFilesRename))
+	mux.HandleFunc("/api/term/files/delete", a.termGated(a.handleTermFilesDelete))
+	mux.HandleFunc("/api/term/files/mkdir", a.termGated(a.handleTermFilesMkdir))
+	mux.HandleFunc("/api/term/files/upload", a.termGated(a.handleTermFilesUpload))
+	mux.HandleFunc("/api/term/files/download", a.termGated(a.handleTermFilesDownload))
 	return mux
 }
 
@@ -822,7 +866,18 @@ func (a *App) handleLogin(w http.ResponseWriter, r *http.Request) {
 		SameSite: http.SameSiteLaxMode, MaxAge: int((12 * time.Hour).Seconds()),
 		Secure: isSecureReq(r),
 	})
-	a.logs.Infof("管理面板登录成功，来自 %s", key)
+	// 敲门改为「登录成功才放行」：把当前真实来源网络记进转发端口的放行名单。
+	// 只是访问入口路径或拿到票据不再算敲门，知道入口但没密码的人打不开 RDP/SSH 转发端口。
+	knocked := false
+	if cfg.knockOn() {
+		knocks.record(key)
+		knocked = true
+	}
+	if knocked {
+		a.logs.Infof("管理面板登录成功，来自 %s（已放行转发端口 7 天）", key)
+	} else {
+		a.logs.Infof("管理面板登录成功，来自 %s", key)
+	}
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
@@ -1006,6 +1061,7 @@ func (a *App) handleConfigImport(w http.ResponseWriter, r *http.Request) {
 	var cfgJSON []byte
 	var certs map[string][]byte
 	var accountKey []byte
+	var termFiles map[string][]byte
 
 	if len(raw) > 4 && raw[0] == 'P' && raw[1] == 'K' {
 		bc, zerr := readBackupZip(raw)
@@ -1014,6 +1070,7 @@ func (a *App) handleConfigImport(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		cfgJSON, certs, accountKey = bc.ConfigJSON, bc.Certs, bc.AccountKey
+		termFiles = bc.TermFiles
 	} else {
 		// 兼容旧版导出的 JSON，以及 {"config": {...}} 包裹（面板 /api/config 的原样回传）
 		var probe map[string]json.RawMessage
@@ -1036,6 +1093,16 @@ func (a *App) handleConfigImport(w http.ResponseWriter, r *http.Request) {
 	if err := a.ApplyConfig(&next, true); err != nil {
 		writeJSON(w, 400, map[string]any{"error": "配置校验失败: " + err.Error()})
 		return
+	}
+
+	// 终端连接（含加密密钥）与应用锁：旧备份里没有这几项就保持现状
+	if names, terr := restoreTermFiles(filepath.Dir(a.cfgPath), termFiles); terr != nil {
+		a.logs.Warnf("终端连接备份恢复失败: %v", terr)
+	} else if len(names) > 0 {
+		a.termConns.reload()
+		a.termAccess.reload()
+		a.termAuth.RevokeAll()
+		a.logs.Infof("已恢复终端连接/应用锁文件 %d 个", len(names))
 	}
 
 	restored, cerr := restoreCerts(next.TLS.CertDir, certs)

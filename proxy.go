@@ -21,9 +21,10 @@ import (
 )
 
 type compiledRule struct {
-	cfg  Rule
-	rp   *httputil.ReverseProxy
-	path string
+	cfg   Rule
+	rp    *httputil.ReverseProxy
+	path  string
+	panel bool // 上游是不是 lightproxy 自己的管理面板（安全入口只拦这类规则）
 }
 
 type Proxy struct {
@@ -42,7 +43,7 @@ func NewProxy(cfg *Config, logs *LogBuffer) (*Proxy, error) {
 		if r.Disable {
 			continue
 		}
-		cr, err := buildRule(r, logs)
+		cr, err := buildRule(r, cfg.Admin.Listen, logs)
 		if err != nil {
 			return nil, fmt.Errorf("规则「%s」: %w", r.Name, err)
 		}
@@ -55,7 +56,48 @@ func NewProxy(cfg *Config, logs *LogBuffer) (*Proxy, error) {
 	return p, nil
 }
 
-func buildRule(r Rule, logs *LogBuffer) (*compiledRule, error) {
+// isPanelTarget 判断一条反代规则的上游是不是 lightproxy 自己的管理面板：
+// 目标端口等于 admin.listen 的端口，且目标主机是回环（127.0.0.1/localhost/::1）
+// 或与 admin.listen 里写明的监听地址一致。面板藏在反代后面时就靠它识别，
+// 安全入口只拦这类规则，其余业务反代规则按域名直接访问。
+func isPanelTarget(target, adminListen string) bool {
+	u, err := url.Parse(target)
+	if err != nil || u.Host == "" {
+		return false
+	}
+	port := u.Port()
+	if port == "" {
+		if u.Scheme == "https" {
+			port = "443"
+		} else {
+			port = "80"
+		}
+	}
+	if port == "" || port != listenPort(adminListen) {
+		return false
+	}
+	h := strings.TrimSuffix(u.Hostname(), ".")
+	if strings.EqualFold(h, "localhost") {
+		return true
+	}
+	if isLocalAddr(h) {
+		return true
+	}
+	ah := strings.TrimSpace(adminListen)
+	if i := strings.LastIndexByte(ah, ':'); i >= 0 {
+		ah = strings.Trim(ah[:i], "[]")
+	}
+	if ah != "" && ah != "0.0.0.0" && ah != "::" {
+		if aip := net.ParseIP(ah); aip != nil {
+			if tip := net.ParseIP(h); tip != nil && aip.Equal(tip) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func buildRule(r Rule, adminListen string, logs *LogBuffer) (*compiledRule, error) {
 	target, err := url.Parse(r.Target)
 	if err != nil || target.Host == "" {
 		return nil, fmt.Errorf("上游地址无效: %s", r.Target)
@@ -126,7 +168,7 @@ func buildRule(r Rule, logs *LogBuffer) (*compiledRule, error) {
 			fmt.Fprintf(w, "上游不可达\n\n目标: %s\n原因: %v\n", upstream, err)
 		},
 	}
-	return &compiledRule{cfg: r, rp: rp, path: prefix}, nil
+	return &compiledRule{cfg: r, rp: rp, path: prefix, panel: isPanelTarget(r.Target, adminListen)}, nil
 }
 
 func joinPath(base, rest string) string {
@@ -160,16 +202,45 @@ func clientIP(r *http.Request) string {
 	return r.RemoteAddr
 }
 
+func normalizeHost(hostport string) string {
+	host := strings.ToLower(hostport)
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	return strings.TrimSuffix(host, ".")
+}
+
+// isPanelRequest 判断这个请求是否命中了指向管理面板的反代规则。
+// 判断时既试原始路径，也试剥掉安全入口前缀后的路径——面板通常配置成
+// panel.example.com → http://127.0.0.1:18080，访问入口时路径会先带前缀再匹配。
+func (p *Proxy) isPanelRequest(r *http.Request, entry string) bool {
+	if p == nil {
+		return false
+	}
+	host := normalizeHost(r.Host)
+	paths := []string{r.URL.Path}
+	if entry != "" {
+		switch {
+		case r.URL.Path == entry || r.URL.Path == entry+"/":
+			paths = append([]string{"/"}, paths...)
+		case strings.HasPrefix(r.URL.Path, entry+"/"):
+			paths = append([]string{r.URL.Path[len(entry):]}, paths...)
+		}
+	}
+	for _, path := range paths {
+		if rule := p.find(host, path); rule != nil && rule.panel {
+			return true
+		}
+	}
+	return false
+}
+
 func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	p.reqs.Add(1)
 	p.live.Add(1)
 	defer p.live.Add(-1)
 
-	host := strings.ToLower(r.Host)
-	if h, _, err := net.SplitHostPort(host); err == nil {
-		host = h
-	}
-	host = strings.TrimSuffix(host, ".")
+	host := normalizeHost(r.Host)
 
 	rule := p.find(host, r.URL.Path)
 	if rule == nil {

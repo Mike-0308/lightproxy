@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 )
 
 // 「只允许用域名访问」的实现。
@@ -42,7 +43,7 @@ func isLANAddr(remoteAddr string) bool {
 	return ip != nil && (ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast())
 }
 
-// isLoopbackAddr 判断这条连接是不是本机自己发起的（反代转发到面板就是这个样子）。
+// isLoopbackAddr 判断这条连接是不是本机回环发起的。
 func isLoopbackAddr(remoteAddr string) bool {
 	host := remoteAddr
 	if h, _, err := net.SplitHostPort(remoteAddr); err == nil {
@@ -52,6 +53,36 @@ func isLoopbackAddr(remoteAddr string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
+var (
+	localIPsOnce sync.Once
+	localIPSet   map[string]bool
+)
+
+// isLocalAddr 判断连接来源是不是本机地址：回环或本机任意网卡 IP。
+// 反代规则的「面板」上游有时写成 http://192.168.31.1:18080 而不是 127.0.0.1，
+// 这时反代连到面板的 RemoteAddr 是本机 LAN IP，也需要信任内部头、识别为面板。
+// 外网或内网其它机器不在本机地址集合里，伪造不了 X-Lp-Client。
+func isLocalAddr(remoteAddr string) bool {
+	ip := net.ParseIP(remoteHost(remoteAddr))
+	if ip == nil {
+		return false
+	}
+	if ip.IsLoopback() {
+		return true
+	}
+	localIPsOnce.Do(func() {
+		localIPSet = map[string]bool{}
+		if addrs, err := net.InterfaceAddrs(); err == nil {
+			for _, a := range addrs {
+				if ipn, ok := a.(*net.IPNet); ok {
+					localIPSet[ipn.IP.String()] = true
+				}
+			}
+		}
+	})
+	return localIPSet[ip.String()]
+}
+
 // clientHeader 是反代转给面板时携带真实来源的内部头。
 // 面板与终端都开在 127.0.0.1 上，连接反过来看永远是回环地址，
 // 不带上真实来源的话，「仅内网」这类判断会全部失效。
@@ -59,12 +90,12 @@ const clientHeader = "X-Lp-Client"
 
 // realClientIP 返回请求的真实来源地址。
 //
-// 只有连接本身来自本机回环（也就是我们自己的反代）时才认 clientHeader ——
+// 只有连接来自本机地址（回环或本机网卡 IP，也就是我们自己的反代）时才认 clientHeader ——
 // 内网或外网的机器直连面板端口是伪造不了这个头的，因为它们的 RemoteAddr
-// 不是回环。这样既保住了「面板走反代也能识别真实来源」，又不会被客户端
+// 不在本机地址集合里。这样既保住了「面板走反代也能识别真实来源」，又不会被客户端
 // 自带一个 X-Forwarded-For 糊弄过去。
 func realClientIP(r *http.Request) string {
-	if isLoopbackAddr(r.RemoteAddr) {
+	if isLocalAddr(r.RemoteAddr) {
 		if v := strings.TrimSpace(r.Header.Get(clientHeader)); v != "" {
 			return v
 		}
@@ -88,7 +119,7 @@ func publicScheme(r *http.Request) string {
 	if r.TLS != nil {
 		return "https"
 	}
-	if isLoopbackAddr(r.RemoteAddr) {
+	if isLocalAddr(r.RemoteAddr) {
 		if p := strings.ToLower(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto"))); p == "https" {
 			return "https"
 		}
@@ -179,18 +210,19 @@ func denyHost(w http.ResponseWriter, r *http.Request, reason string) {
 	fmt.Fprintf(w, "403 拒绝访问\n\n%s\n\n当前 Host: %s\n", reason, host)
 }
 
-// ---------------- 安全入口 ----------------
+// ---------------- 安全入口（只保护管理面板） ----------------
 //
-// 只允许域名访问解决了「IP 直连」，但域名本身是公开的（证书透明日志里就有），
-// 扫描器拿域名逐端口扫一样能撞到反代。安全入口再加一道：外网必须走
-// https://域名:端口/<入口>，直接访问域名根路径一律 404，看起来就像没服务。
+// 只允许域名访问解决了「IP 直连」，但域名本身是公开的（证书透明日志里就有）。
+// 安全入口只加在 lightproxy 自己的管理面板上（反代规则目标指向 admin.listen 的那条）：
+// 外网进面板必须走 https://面板域名:端口/<入口>，直接访问面板域名根路径一律 404，
+// 看起来就像没服务。业务反代规则不受入口路径限制，App 客户端可以按域名直接连。
 //
 // 内网/本机来源不受限制——在家用 IP 或内网域名直接访问仍然照常，不会把自己锁在外面。
 
 const entryCookieName = "lp_entry"
 
-// entrySwitch 判断请求能否通过安全入口，并返回剥离入口前缀后的路径。
-// ok=false 表示按「没有这个服务」处理（404）。
+// entrySwitch 判断面板请求能否通过安全入口，并返回剥离入口前缀后的路径。
+// 只对命中管理面板规则的请求调用；ok=false 表示按「没有这个服务」处理（404）。
 func (c *Config) entrySwitch(r *http.Request) (path string, ok bool) {
 	p := r.URL.Path
 	entry := c.Security.EntryPath
